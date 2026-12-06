@@ -1,8 +1,19 @@
 import { useEffect, useRef } from "react";
 import { Map as MapLibreMap, Marker, NavigationControl, setWorkerUrl } from "maplibre-gl";
 import mapWorkerUrl from "maplibre-gl/dist/maplibre-gl-worker.mjs?url";
-import { demPreviewUrl, supportingLayerFileUrl, supportingLayerPreviewUrl } from "../../services/api";
-import type { DemMetadata, GeographicCoordinates, MapState, SupportingLayersResponse } from "../../types/api";
+import {
+  costMapPreviewUrl,
+  demPreviewUrl,
+  supportingLayerFileUrl,
+  supportingLayerPreviewUrl,
+} from "../../services/api";
+import type {
+  CostMapState,
+  DemMetadata,
+  GeographicCoordinates,
+  MapState,
+  SupportingLayersResponse,
+} from "../../types/api";
 
 setWorkerUrl(mapWorkerUrl);
 
@@ -17,6 +28,9 @@ interface MapViewProps {
   supportingLayers: SupportingLayersResponse | null;
   supportingVisibility: Record<string, boolean>;
   supportingOpacity: Record<string, number>;
+  costMap: CostMapState | null;
+  costVisible: boolean;
+  costFactorVisibility: Record<string, boolean>;
   onMapStateChange: (state: MapState, detail?: string) => void;
   onZoomChange: (zoom: number) => void;
   onCursorChange: (coordinates: GeographicCoordinates | null) => void;
@@ -26,7 +40,7 @@ interface MapViewProps {
 function setBaseMapVisibility(map: MapLibreMap, visible: boolean) {
   const managedLayers = new Set(["dem-raster", "hillshade-raster", "dem-footprint"]);
   for (const layer of map.getStyle()?.layers ?? []) {
-    if (!managedLayers.has(layer.id)) {
+    if (!managedLayers.has(layer.id) && !layer.id.startsWith("cost-")) {
       map.setLayoutProperty(layer.id, "visibility", visible ? "visible" : "none");
     }
   }
@@ -46,6 +60,61 @@ function removeSupportingLayers(map: MapLibreMap) {
   const sourceIds = ["vegetation-image", "landcover-image", "rivers-data", "water-bodies-data", "roads-data"];
   for (const layerId of layerIds) if (map.getLayer(layerId)) map.removeLayer(layerId);
   for (const sourceId of sourceIds) if (map.getSource(sourceId)) map.removeSource(sourceId);
+}
+
+function removeCostLayers(map: MapLibreMap) {
+  const layerIds = [
+    "cost-combined-raster",
+    "cost-slope-raster",
+    "cost-landcover-raster",
+    "cost-roads-raster",
+    "cost-water_bodies-raster",
+    "cost-rivers-raster",
+    "cost-vegetation-raster",
+  ];
+  for (const layerId of layerIds) if (map.getLayer(layerId)) map.removeLayer(layerId);
+  for (const sourceId of layerIds.map((id) => id.replace("-raster", "-image"))) {
+    if (map.getSource(sourceId)) map.removeSource(sourceId);
+  }
+}
+
+function addCostLayers(
+  map: MapLibreMap,
+  dem: DemMetadata | null,
+  costMap: CostMapState | null,
+  costVisible: boolean,
+  factorVisibility: Record<string, boolean>,
+) {
+  removeCostLayers(map);
+  if (!dem?.geographic_bounds || !costMap?.generated) return;
+  const bounds = dem.geographic_bounds;
+  const coordinates: [[number, number], [number, number], [number, number], [number, number]] = [
+    [bounds.west, bounds.north],
+    [bounds.east, bounds.north],
+    [bounds.east, bounds.south],
+    [bounds.west, bounds.south],
+  ];
+  const addRaster = (name: string) => {
+    const sourceId = `cost-${name}-image`;
+    map.addSource(sourceId, {
+      type: "image",
+      url: costMapPreviewUrl(costMap.dem_id, name, costMap.updated_at),
+      coordinates,
+    });
+    map.addLayer({
+      id: `cost-${name}-raster`,
+      type: "raster",
+      source: sourceId,
+      paint: {
+        "raster-opacity": name === "combined" ? 0.82 : 0.68,
+        "raster-resampling": "linear",
+      },
+    });
+  };
+  if (costVisible) addRaster("combined");
+  for (const name of ["slope", "landcover", "roads", "water_bodies", "rivers", "vegetation"]) {
+    if (factorVisibility[name] && costMap.factors[name]?.generated) addRaster(name);
+  }
 }
 
 function addSupportingLayers(
@@ -198,6 +267,9 @@ export default function MapView({
   supportingLayers,
   supportingVisibility,
   supportingOpacity,
+  costMap,
+  costVisible,
+  costFactorVisibility,
   onMapStateChange,
   onZoomChange,
   onCursorChange,
@@ -214,8 +286,19 @@ export default function MapView({
   const supportingLayersRef = useRef(supportingLayers);
   const supportingVisibilityRef = useRef(supportingVisibility);
   const supportingOpacityRef = useRef(supportingOpacity);
+  const costMapRef = useRef(costMap);
+  const costVisibleRef = useRef(costVisible);
+  const costFactorVisibilityRef = useRef(costFactorVisibility);
   const styleLoadedRef = useRef(false);
   const callbacksRef = useRef({ onMapStateChange, onZoomChange, onCursorChange, onLocationSelect });
+  const generatedCostLayers = Object.entries(costMap?.factors ?? {})
+    .filter(([, factor]) => factor.generated)
+    .map(([name]) => name)
+    .sort()
+    .join(",");
+  const costLayerVisible = costVisible || Object.entries(costFactorVisibility).some(
+    ([name, visible]) => visible && costMap?.factors[name]?.generated,
+  );
 
   useEffect(() => {
     callbacksRef.current = { onMapStateChange, onZoomChange, onCursorChange, onLocationSelect };
@@ -229,7 +312,21 @@ export default function MapView({
     supportingLayersRef.current = supportingLayers;
     supportingVisibilityRef.current = supportingVisibility;
     supportingOpacityRef.current = supportingOpacity;
-  }, [dem, demVisible, hillshadeVisible, hillshadeOpacity, supportingLayers, supportingVisibility, supportingOpacity]);
+    costMapRef.current = costMap;
+    costVisibleRef.current = costVisible;
+    costFactorVisibilityRef.current = costFactorVisibility;
+  }, [
+    dem,
+    demVisible,
+    hillshadeVisible,
+    hillshadeOpacity,
+    supportingLayers,
+    supportingVisibility,
+    supportingOpacity,
+    costMap,
+    costVisible,
+    costFactorVisibility,
+  ]);
 
   useEffect(() => {
     const container = containerRef.current;
@@ -269,6 +366,7 @@ export default function MapView({
       setBaseMapVisibility(map, baseMapVisibleRef.current);
       addDemLayers(map, demRef.current);
       addSupportingLayers(map, demRef.current, supportingLayersRef.current, supportingVisibilityRef.current, supportingOpacityRef.current);
+      addCostLayers(map, demRef.current, costMapRef.current, costVisibleRef.current, costFactorVisibilityRef.current);
       applyDemVisibility(map, demVisibleRef.current, hillshadeVisibleRef.current, hillshadeOpacityRef.current);
       callbacksRef.current.onMapStateChange("ready");
       callbacksRef.current.onZoomChange(map.getZoom());
@@ -278,9 +376,12 @@ export default function MapView({
         callbacksRef.current.onMapStateChange("error", event.error.message || "Map style failed to load.");
       } else if (
         "sourceId" in event &&
-        (event.sourceId === "dem-image" || event.sourceId === "hillshade-image")
+        typeof event.sourceId === "string" &&
+        (event.sourceId === "dem-image" ||
+          event.sourceId === "hillshade-image" ||
+          event.sourceId.startsWith("cost-"))
       ) {
-        callbacksRef.current.onMapStateChange("error", "A DEM map preview failed to load.");
+        callbacksRef.current.onMapStateChange("error", "A raster map preview failed to load.");
       }
     });
     map.on("mousemove", (event) => {
@@ -334,6 +435,20 @@ export default function MapView({
 
   useEffect(() => {
     const map = mapRef.current;
+    if (!map || !styleLoadedRef.current) return;
+    addCostLayers(map, dem, costMap, costVisible, costFactorVisibility);
+  }, [
+    dem,
+    costMap?.dem_id,
+    costMap?.generated,
+    costMap?.updated_at,
+    generatedCostLayers,
+    costVisible,
+    costFactorVisibility,
+  ]);
+
+  useEffect(() => {
+    const map = mapRef.current;
     if (map && styleLoadedRef.current) {
       applyDemVisibility(map, demVisible, hillshadeVisible, hillshadeOpacity);
     }
@@ -346,6 +461,13 @@ export default function MapView({
         <div className="map-message map-message--error" role="alert">
           <strong>Map configuration issue</strong>
           <span>{configurationError}</span>
+        </div>
+      )}
+      {costLayerVisible && costMap?.generated && (
+        <div className="cost-legend" aria-label="Traversal cost legend">
+          <strong>{costVisible ? "Combined traversal cost" : "Factor traversal cost"}</strong>
+          <div className="cost-legend-gradient" />
+          <div><span>Low</span><span>High</span></div>
         </div>
       )}
     </div>

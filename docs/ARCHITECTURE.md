@@ -2,16 +2,16 @@
 
 ## Overview
 
-The application is split into independently runnable frontend and backend projects. The React client owns the interface, map interactions, and API requests. FastAPI owns DEM validation, metadata extraction, coordinate transformations, hillshade generation, and map-preview generation. Routing and analysis beyond DEM recognition are not included in Phase 2.
+The application is split into independently runnable frontend and backend projects. The React client owns the interface, map interactions, and API requests. FastAPI owns DEM validation, metadata extraction, coordinate transformations, hillshade generation, optional geographical data retrieval, and raster cost-map generation. Route planning and analysis beyond the Phase 4 cost surface are not included.
 
 ## Frontend
 
 - `frontend/src/App.tsx`: application state, header, and workspace composition.
 - `frontend/src/components/Map/`: MapLibre map lifecycle, controls, map events, marker, and resize observation.
-- `frontend/src/components/Sidebar/`: map readouts, DEM upload/metadata panel, and control composition.
-- `frontend/src/components/LayerManager/`: base-map, DEM, and hillshade visibility plus hillshade opacity.
+- `frontend/src/components/Sidebar/`: map readouts, DEM upload/metadata panel, cost configuration and control composition.
+- `frontend/src/components/LayerManager/`: base-map, DEM, support-layer and cost-layer visibility.
 - `frontend/src/components/StatusPanel/`: frontend, backend, and map status.
-- `frontend/src/services/`: backend URL validation, health checks, and DEM upload/removal requests.
+- `frontend/src/services/`: backend URL validation, health checks, DEM upload/removal, supporting-layer and cost-map requests.
 - `frontend/src/hooks/`: periodic health-check state.
 - `frontend/src/types/`: shared frontend API and geographic value shapes.
 
@@ -23,6 +23,7 @@ Vite reads `VITE_API_BASE_URL` and `VITE_MAP_STYLE_URL` from frontend environmen
 - `backend/app/api/router.py`: `/api` route aggregation.
 - `backend/app/api/routes/`: focused health and DEM route modules.
 - `backend/app/services/dem_processing.py`: Rasterio/PyProj processing, statistics, hillshade, and preview creation.
+- `backend/app/services/cost_map.py`: factor availability, DEM-grid alignment, normalized factor generation, cached weighted composition, and inspection.
 - `backend/app/models.py`: Pydantic response models, including DEM metadata.
 - `backend/tests/`: endpoint behavior tests.
 
@@ -39,6 +40,23 @@ The processing service creates a single-band, georeferenced hillshade GeoTIFF us
 MapLibre adds the previews as independent image sources over the WGS84 bounds and draws the transformed footprint as a line. Uploading a located DEM fits the map to its extent. DEM and hillshade visibility are separate, hillshade opacity is adjustable, and base-map visibility changes only the basemap style layers. The map layer UI never assigns a location to an unreferenced dataset.
 
 DEM API: `POST /api/dem/upload`, `GET /api/dem/{dem_id}`, `GET /api/dem/{dem_id}/preview?layer=dem|hillshade`, `GET /api/dem/{dem_id}/hillshade`, and `DELETE /api/dem/{dem_id}`. Responses use Pydantic models; file responses expose generated raster/image content without exposing server paths.
+
+### Phase 4 Cost Map
+
+The uploaded DEM is the analysis-grid authority: its CRS, affine transform, dimensions and resolution are retained. The source DEM and Phase 3 data are never overwritten. Factor GeoTIFFs, aligned raster inputs needed for class-cost updates, configuration, and bounded map previews are kept in a separate per-DEM `cost-map/` directory.
+
+Availability is determined from the actual source files, georeferencing, usable features and overlap with the DEM, not merely from provider status. Slope is derived from DEM elevation and horizontal units. ESA WorldCover is aligned using nearest-neighbour resampling and translated through editable class penalties; NDVI uses bilinear alignment and a 0–1 transformation. Road features produce a distance cost that rises linearly from 0 on the road to 1 at 1 km. Mapped water-body and river pixels have cost 1 and other cells cost 0 for those factors; these are soft costs, not barriers. WorldCover is not used as a vegetation-density substitute.
+
+Each factor is stored as a normalized float raster (0 = lower cost, 1 = higher cost). The combined value is `Σ(factor_cost × factor_weight) / Σ(valid_factor_weights)` per cell. Thus weights are normalized over enabled factors with valid data at each cell; missing support coverage is excluded rather than interpreted as zero. DEM NoData and cells without any enabled valid factor remain NoData. Raster calculations iterate fixed-size windows, and only bounded colorized previews are served to MapLibre. Weight-only updates reuse generated factors and rewrite only the combined raster and preview.
+
+The sidebar exposes availability/source explanations, factor enable controls, 0–100 weights, editable 0–1 WorldCover class costs, reset-to-defaults and generate/update actions. The map can display the combined cost or individual generated factors; clicking the map queries per-factor and combined values.
+
+Cost-map API:
+
+- `GET /api/dem/{dem_id}/cost-map` reports availability, preferences and generated factors.
+- `POST /api/dem/{dem_id}/cost-map` validates the preference object and generates or updates the weighted map.
+- `GET /api/dem/{dem_id}/cost-map/preview?layer=combined|slope|landcover|roads|water_bodies|rivers|vegetation` serves bounded PNG overlays.
+- `GET /api/dem/{dem_id}/cost-map/inspect?longitude=...&latitude=...` returns normalized factor values, using `null` for missing values.
 
 ## Map Integration
 

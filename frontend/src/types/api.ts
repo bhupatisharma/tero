@@ -79,3 +79,35 @@ export interface SupportingLayersResponse {
   dem_id: string;
   layers: Record<string, SupportingLayerStatus>;
 }
+
+export interface CostFactorState {
+  name: string;
+  available: boolean;
+  status: "available" | "unavailable";
+  source: string;
+  reason: string | null;
+  generated: boolean;
+  enabled: boolean;
+  weight: number;
+}
+
+export interface CostMapState {
+  dem_id: string;
+  generated: boolean;
+  factors: Record<string, CostFactorState>;
+  landcover_class_costs: Record<string, number>;
+  updated_at: string | null;
+}
+
+export interface CostMapPreferences {
+  factors: Record<string, { enabled: boolean; weight: number }>;
+  landcover_class_costs: Record<string, number>;
+}
+
+export interface CostMapInspection {
+  longitude: number;
+  latitude: number;
+  inside_dem: boolean;
+  combined_cost: number | null;
+  factors: Record<string, number | null>;
+}

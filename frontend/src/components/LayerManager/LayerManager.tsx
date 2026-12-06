@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { refreshSupportingLayer } from "../../services/api";
-import type { DemMetadata, SupportingLayersResponse } from "../../types/api";
+import type { CostMapState, DemMetadata, SupportingLayersResponse } from "../../types/api";
 
 interface LayerManagerProps {
   baseMapVisible: boolean;
@@ -17,6 +17,11 @@ interface LayerManagerProps {
   onSupportingVisibilityChange?: (name: string, visible: boolean) => void;
   supportingOpacity?: Record<string, number>;
   onSupportingOpacityChange?: (name: string, opacity: number) => void;
+  costMap?: CostMapState | null;
+  costVisible?: boolean;
+  onCostVisibleChange?: (visible: boolean) => void;
+  costFactorVisibility?: Record<string, boolean>;
+  onCostFactorVisibilityChange?: (name: string, visible: boolean) => void;
 }
 
 export default function LayerManager({
@@ -34,6 +39,11 @@ export default function LayerManager({
   onSupportingVisibilityChange = () => undefined,
   supportingOpacity = {},
   onSupportingOpacityChange = () => undefined,
+  costMap = null,
+  costVisible = false,
+  onCostVisibleChange = () => undefined,
+  costFactorVisibility = {},
+  onCostFactorVisibilityChange = () => undefined,
 }: LayerManagerProps) {
   const [refreshing, setRefreshing] = useState<string | null>(null);
   const labels: Record<string, string> = {
@@ -42,6 +52,14 @@ export default function LayerManager({
     rivers: "Rivers",
     water_bodies: "Water bodies",
     roads: "Roads",
+  };
+  const costLabels: Record<string, string> = {
+    slope: "Slope cost",
+    landcover: "Land-cover cost",
+    roads: "Road proximity cost",
+    water_bodies: "Water-body cost",
+    rivers: "River cost",
+    vegetation: "Vegetation cost",
   };
   return (
     <section className="sidebar-section" aria-labelledby="layers-heading">
@@ -162,6 +180,43 @@ export default function LayerManager({
               </button>
             </div>
           ))}
+          {costMap && (
+            <div className="cost-layer-group">
+              <label className="layer-row">
+                <span className="layer-swatch layer-swatch--combined-cost" aria-hidden="true" />
+                <span className="layer-name">
+                  <strong>Combined cost map</strong>
+                  <small>{costMap.generated ? "Weighted normalized cost" : "Generate to view"}</small>
+                </span>
+                <input
+                  aria-label="Show combined cost map"
+                  type="checkbox"
+                  checked={costVisible}
+                  disabled={!costMap.generated}
+                  onChange={(event) => onCostVisibleChange(event.target.checked)}
+                />
+              </label>
+              {Object.entries(costMap.factors)
+                .filter(([, factor]) => factor.available && factor.generated)
+                .map(([name]) => (
+                  <label className="layer-row cost-layer-row" key={name}>
+                    <span className="layer-swatch layer-swatch--factor-cost" aria-hidden="true" />
+                    <span className="layer-name">
+                      <strong>{costLabels[name] ?? name}</strong>
+                      <small>Normalized 0–1 factor cost</small>
+                    </span>
+                    <input
+                      type="checkbox"
+                      aria-label={`Show ${costLabels[name] ?? name} layer`}
+                      checked={costFactorVisibility[name] ?? false}
+                      onChange={(event) =>
+                        onCostFactorVisibilityChange(name, event.target.checked)
+                      }
+                    />
+                  </label>
+                ))}
+            </div>
+          )}
         </>
       )}
     </section>

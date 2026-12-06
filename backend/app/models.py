@@ -1,4 +1,4 @@
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, Field
 
 
 class HealthResponse(BaseModel):
@@ -79,3 +79,44 @@ class SupportingLayerStatus(BaseModel):
 class SupportingLayersResponse(BaseModel):
     dem_id: str
     layers: dict[str, SupportingLayerStatus]
+
+
+class CostFactorPreference(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool
+    weight: float = Field(ge=0, le=100, allow_inf_nan=False, strict=True)
+
+
+class CostMapRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    factors: dict[str, CostFactorPreference]
+    landcover_class_costs: dict[int, float] = Field(default_factory=dict)
+
+
+class CostFactorState(BaseModel):
+    name: str
+    available: bool
+    status: str
+    source: str
+    reason: str | None = None
+    generated: bool = False
+    enabled: bool = False
+    weight: float = 0
+
+
+class CostMapState(BaseModel):
+    dem_id: str
+    generated: bool
+    factors: dict[str, CostFactorState]
+    landcover_class_costs: dict[int, float]
+    updated_at: str | None = None
+
+
+class CostMapInspection(BaseModel):
+    longitude: float
+    latitude: float
+    inside_dem: bool
+    combined_cost: float | None = None
+    factors: dict[str, float | None]

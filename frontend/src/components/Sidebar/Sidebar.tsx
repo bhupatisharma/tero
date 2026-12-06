@@ -1,7 +1,17 @@
 import LayerManager from "../LayerManager/LayerManager";
+import CostConfigurationPanel from "./CostConfigurationPanel";
 import DemUploadPanel from "./DemUploadPanel";
 import StatusPanel from "../StatusPanel/StatusPanel";
-import type { BackendHealth, DemMetadata, GeographicCoordinates, MapState, SupportingLayersResponse } from "../../types/api";
+import type {
+  BackendHealth,
+  CostMapInspection,
+  CostMapPreferences,
+  CostMapState,
+  DemMetadata,
+  GeographicCoordinates,
+  MapState,
+  SupportingLayersResponse,
+} from "../../types/api";
 
 interface SidebarProps {
   backend: BackendHealth;
@@ -31,6 +41,18 @@ interface SidebarProps {
   onSupportingVisibilityChange: (name: string, visible: boolean) => void;
   supportingOpacity: Record<string, number>;
   onSupportingOpacityChange: (name: string, opacity: number) => void;
+  costMap: CostMapState | null;
+  costVisible: boolean;
+  onCostVisibleChange: (visible: boolean) => void;
+  costFactorVisibility: Record<string, boolean>;
+  onCostFactorVisibilityChange: (name: string, visible: boolean) => void;
+  costPreferences: CostMapPreferences | null;
+  costInspection: CostMapInspection | null;
+  costError: string;
+  costInspectionError: string;
+  costGenerating: boolean;
+  onCostPreferencesChange: (preferences: CostMapPreferences) => void;
+  onGenerateCostMap: () => void;
   isOpen: boolean;
 }
 
@@ -83,6 +105,11 @@ export default function Sidebar(props: SidebarProps) {
         onSupportingVisibilityChange={props.onSupportingVisibilityChange}
         supportingOpacity={props.supportingOpacity}
         onSupportingOpacityChange={props.onSupportingOpacityChange}
+        costMap={props.costMap}
+        costVisible={props.costVisible}
+        onCostVisibleChange={props.onCostVisibleChange}
+        costFactorVisibility={props.costFactorVisibility}
+        onCostFactorVisibilityChange={props.onCostFactorVisibilityChange}
       />
       <DemUploadPanel
         dem={props.dem}
@@ -94,10 +121,22 @@ export default function Sidebar(props: SidebarProps) {
         onCancelUpload={props.onDemUploadCancel}
         onRemove={props.onDemRemove}
       />
+      <CostConfigurationPanel
+        demId={props.dem?.dem_id ?? null}
+        state={props.costMap}
+        preferences={props.costPreferences}
+        inspection={props.costInspection}
+        selectedCoordinates={props.selectedCoordinates}
+        error={props.costError}
+        inspectionError={props.costInspectionError}
+        isGenerating={props.costGenerating}
+        onPreferencesChange={props.onCostPreferencesChange}
+        onGenerate={props.onGenerateCostMap}
+      />
       <StatusPanel backend={props.backend} mapState={props.mapState} mapDetail={props.mapDetail} />
       <div className="sidebar-footer">
         <span className="footer-rule" />
-        <span>TERO / GEOGRAPHICAL DATA / PHASE 03</span>
+        <span>TERO / COST ANALYSIS / PHASE 04</span>
       </div>
     </aside>
   );

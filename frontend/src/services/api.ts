@@ -1,4 +1,12 @@
-import type { DemMetadata, HealthResponse, SupportingLayerStatus, SupportingLayersResponse } from "../types/api";
+import type {
+  CostMapInspection,
+  CostMapPreferences,
+  CostMapState,
+  DemMetadata,
+  HealthResponse,
+  SupportingLayerStatus,
+  SupportingLayersResponse,
+} from "../types/api";
 
 const DEFAULT_API_URL = "http://127.0.0.1:8000";
 
@@ -153,4 +161,91 @@ export function supportingLayerFileUrl(demId: string, layer: string): string {
 
 export function supportingLayerPreviewUrl(demId: string, layer: "vegetation" | "landcover"): string {
   return `${API_BASE_URL}/api/dem/${encodeURIComponent(demId)}/layers/${encodeURIComponent(layer)}/preview`;
+}
+
+function isCostMapState(value: unknown): value is CostMapState {
+  if (typeof value !== "object" || value === null) return false;
+  const state = value as Partial<CostMapState>;
+  return (
+    typeof state.dem_id === "string" &&
+    typeof state.generated === "boolean" &&
+    typeof state.factors === "object" &&
+    state.factors !== null &&
+    typeof state.landcover_class_costs === "object" &&
+    state.landcover_class_costs !== null
+  );
+}
+
+async function costMapResponse(response: Response): Promise<CostMapState> {
+  if (!response.ok) {
+    let detail = `Cost-map request failed (HTTP ${response.status}).`;
+    try {
+      const body: unknown = await response.json();
+      if (typeof body === "object" && body !== null && "detail" in body) {
+        const value = (body as { detail: unknown }).detail;
+        if (typeof value === "string") detail = value;
+        else if (Array.isArray(value)) {
+          detail = value
+            .map((item) => typeof item === "object" && item !== null && "msg" in item
+              ? String((item as { msg: unknown }).msg)
+              : String(item))
+            .join("; ");
+        }
+      }
+    } catch {
+      // Keep the HTTP status message when the backend response is not JSON.
+    }
+    throw new Error(detail);
+  }
+  const body: unknown = await response.json();
+  if (!isCostMapState(body)) throw new Error("Backend returned an invalid cost-map status.");
+  return body;
+}
+
+export async function fetchCostMapState(demId: string): Promise<CostMapState> {
+  if (apiConfigurationError) throw new Error(apiConfigurationError);
+  const response = await fetch(`${API_BASE_URL}/api/dem/${encodeURIComponent(demId)}/cost-map`);
+  return costMapResponse(response);
+}
+
+export async function updateCostMap(
+  demId: string,
+  preferences: CostMapPreferences,
+): Promise<CostMapState> {
+  if (apiConfigurationError) throw new Error(apiConfigurationError);
+  const response = await fetch(`${API_BASE_URL}/api/dem/${encodeURIComponent(demId)}/cost-map`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Accept: "application/json" },
+    body: JSON.stringify(preferences),
+  });
+  return costMapResponse(response);
+}
+
+export async function fetchCostMapInspection(
+  demId: string,
+  longitude: number,
+  latitude: number,
+): Promise<CostMapInspection> {
+  if (apiConfigurationError) throw new Error(apiConfigurationError);
+  const query = new URLSearchParams({ longitude: String(longitude), latitude: String(latitude) });
+  const response = await fetch(
+    `${API_BASE_URL}/api/dem/${encodeURIComponent(demId)}/cost-map/inspect?${query}`,
+  );
+  if (!response.ok) throw new Error(`Could not inspect cost-map values (HTTP ${response.status}).`);
+  const body: unknown = await response.json();
+  if (
+    typeof body !== "object" ||
+    body === null ||
+    typeof (body as Partial<CostMapInspection>).inside_dem !== "boolean" ||
+    typeof (body as Partial<CostMapInspection>).factors !== "object"
+  ) {
+    throw new Error("Backend returned invalid cost-map inspection values.");
+  }
+  return body as CostMapInspection;
+}
+
+export function costMapPreviewUrl(demId: string, layer: string, version?: string | null): string {
+  const query = new URLSearchParams({ layer });
+  if (version) query.set("v", version);
+  return `${API_BASE_URL}/api/dem/${encodeURIComponent(demId)}/cost-map/preview?${query}`;
 }

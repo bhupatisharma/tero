@@ -99,7 +99,7 @@ After a georeferenced DEM upload succeeds, TERO automatically starts independent
 - **Water bodies** - OpenStreetMap water and wetland features queried separately with OSMnx.
 - **Roads** - OpenStreetMap highway features queried and clipped with OSMnx.
 
-The complete transformed DEM footprint, not only its corners or centre, is used for provider queries. The backend stores validated outputs under `data/fetched/{dem_id}/`, including GeoTIFF rasters, GeoJSON vector data, preview images and provenance metadata. Vector features are clipped to the DEM footprint and raster outputs use the DEM CRS and alignment.
+The complete transformed DEM footprint, not only its corners or centre, is used for provider queries. The backend stores validated outputs under `backend/data/dems/{dem_id}/fetched/`, including GeoTIFF rasters, GeoJSON vector data, preview images and provenance metadata. Vector features are clipped to the DEM footprint and raster outputs use the DEM CRS and alignment.
 
 Supporting layer status is available from `GET /api/dem/{dem_id}/layers`. Individual providers can be refreshed with `POST /api/dem/{dem_id}/layers/{layer}/refresh`. Downloadable outputs are served by `GET /api/dem/{dem_id}/layers/{layer}/file`; raster previews are at `GET /api/dem/{dem_id}/layers/{layer}/preview`.
 
@@ -110,6 +110,18 @@ python -m pip install -r backend/requirements.txt
 ```
 
 Provider failures are isolated and shown in the TERO layer manager. Sentinel-2 searches and signed asset reads have bounded retries/timeouts, SCL masking retains only clear classes, and multi-scene NDVI medians are written in blocks through a temporary on-disk stack. OSMnx queries use the complete DEM polygon and run with a hard timeout; empty results and network errors are reported as failures. Interrupted fetches are recovered as failed instead of remaining in `processing`.
+
+## Phase 4: Raster cost map
+
+After uploading a georeferenced DEM, open **Cost model** in the sidebar. Slope is available directly from the DEM; land-cover, road, water-body, river and vegetation factors are enabled only when their actual Phase 3 files are valid. Missing, empty or invalid sources are disabled with a reason; the model does not fabricate replacement layers or treat WorldCover as vegetation density.
+
+The DEM CRS, affine transform and resolution define the analysis grid. Continuous rasters are warped with bilinear resampling, categorical WorldCover with nearest-neighbour resampling, and vector features are rasterized on that grid. Generated factor GeoTIFFs are stored separately under each DEM's `cost-map/` directory, while bounded PNG previews are used by MapLibre. Changing weights recomputes only the combined raster. WorldCover classes can also be assigned individual normalized costs in the panel.
+
+Every factor cost is normalized to 0–1, with larger values representing greater traversal cost. The combined value at each cell is the weighted mean of enabled factors with valid data there; unavailable or NoData factor values are omitted and the remaining weights are renormalized. DEM NoData remains NoData. Roads add a soft proximity cost that increases with distance (capped at 1 km); mapped river and water pixels add a soft cost, not an absolute barrier.
+
+Cost preferences are submitted to `POST /api/dem/{dem_id}/cost-map` as `factors` (an `enabled` flag and a 0–100 `weight` for every factor) and optional `landcover_class_costs` (ESA class values mapped to 0–1 costs). `GET /api/dem/{dem_id}/cost-map` reports availability, provenance and generated factors. Preview images are available from `GET /api/dem/{dem_id}/cost-map/preview?layer=combined|slope|landcover|roads|water_bodies|rivers|vegetation`; click-to-inspect uses `GET /api/dem/{dem_id}/cost-map/inspect?longitude=...&latitude=...`.
+
+Cost-map factors and preferences are cached per uploaded DEM ID under `backend/data/dems/{dem_id}/cost-map/`. Changing weights reuses those generated factors; uploading the same file again creates a new DEM ID and does not reuse the previous upload's cache. The current sidebar does not restore an active DEM after a browser reload, although its files remain on disk until removed. Replacing or removing the active DEM requests deletion of its stored files.
 
 ## Checks
 
@@ -132,4 +144,4 @@ GitHub Actions runs frontend and backend checks on Ubuntu and Windows. Windows i
 
 ## Scope
 
-Phase 2 provides single-band GeoTIFF ingestion, metadata and statistics, geographic coverage, a computed hillshade, and bounded map previews. Route planning, cost surfaces, constraints, multi-band DEM interpretation, and 3D terrain rendering remain out of scope. See [docs/IMPLEMENTATION_STATUS.md](docs/IMPLEMENTATION_STATUS.md) for completed work and limitations.
+Phases 1–4 provide the map workspace, DEM ingestion and previews, optional geographical data, and a dynamic weighted cost surface. A* routing, start/destination selection, geographical restrictions, alternative routes, multi-band DEM interpretation, and 3D terrain rendering remain out of scope. See [docs/IMPLEMENTATION_STATUS.md](docs/IMPLEMENTATION_STATUS.md) for completed work and limitations.

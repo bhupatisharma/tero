@@ -3,11 +3,24 @@ import shutil
 import uuid
 from pathlib import Path
 
-from fastapi import APIRouter, HTTPException, Request, UploadFile
+from fastapi import APIRouter, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse
 from starlette.concurrency import run_in_threadpool
 
-from app.models import DemMetadata, SupportingLayerStatus, SupportingLayersResponse
+from app.models import (
+    CostMapInspection,
+    CostMapRequest,
+    CostMapState,
+    DemMetadata,
+    SupportingLayerStatus,
+    SupportingLayersResponse,
+)
+from app.services.cost_map import (
+    CostMapProcessingError,
+    generate_cost_map,
+    get_cost_map_state,
+    inspect_cost_map,
+)
 from app.services.dem_processing import DemProcessingError, load_metadata, process_dem
 from app.services.layer_cache import LAYER_FILES, fetched_directory, initialize_status, load_status
 from app.services.layer_orchestration import fetch_one_layer, start_layer_fetches
@@ -149,7 +162,58 @@ def get_supporting_layer_preview(request: Request, dem_id: str, layer: str) -> F
         raise HTTPException(status_code=404, detail="Raster preview is unavailable.")
     return FileResponse(preview, media_type="image/png", filename=preview.name)
 
-  
+
+@router.get("/{dem_id}/cost-map", response_model=CostMapState)
+def get_dem_cost_map(request: Request, dem_id: str) -> CostMapState:
+    directory = _dem_directory(request, dem_id)
+    try:
+        return get_cost_map_state(directory, dem_id)
+    except CostMapProcessingError as error:
+        raise HTTPException(status_code=500, detail=str(error)) from error
+
+
+@router.post("/{dem_id}/cost-map", response_model=CostMapState)
+async def update_dem_cost_map(
+    request: Request,
+    dem_id: str,
+    preferences: CostMapRequest,
+) -> CostMapState:
+    directory = _dem_directory(request, dem_id)
+    try:
+        return await run_in_threadpool(generate_cost_map, directory, dem_id, preferences)
+    except CostMapProcessingError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+
+
+@router.get("/{dem_id}/cost-map/preview")
+def get_cost_map_preview(
+    request: Request,
+    dem_id: str,
+    layer: str = "combined",
+) -> FileResponse:
+    directory = _dem_directory(request, dem_id)
+    if layer not in {"combined", "slope", "landcover", "roads", "water_bodies", "rivers", "vegetation"}:
+        raise HTTPException(status_code=400, detail="Unknown cost-map preview layer.")
+    preview = directory / "cost-map" / f"{layer}.png"
+    if not preview.is_file():
+        raise HTTPException(status_code=409, detail="The requested cost-map preview is unavailable.")
+    return FileResponse(preview, media_type="image/png", filename=preview.name)
+
+
+@router.get("/{dem_id}/cost-map/inspect", response_model=CostMapInspection)
+def inspect_dem_cost_map(
+    request: Request,
+    dem_id: str,
+    longitude: float = Query(ge=-180, le=180),
+    latitude: float = Query(ge=-90, le=90),
+) -> CostMapInspection:
+    directory = _dem_directory(request, dem_id)
+    try:
+        return inspect_cost_map(directory, dem_id, longitude, latitude)
+    except CostMapProcessingError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+
+
 @router.delete("/{dem_id}", status_code=204)
 def delete_dem(request: Request, dem_id: str) -> None:
     directory = _dem_directory(request, dem_id)
