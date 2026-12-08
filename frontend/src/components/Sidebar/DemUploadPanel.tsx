@@ -6,7 +6,7 @@ const MAX_UPLOAD_BYTES = 512 * 1024 * 1024;
 interface DemUploadPanelProps {
   dem: DemMetadata | null;
   isUploading: boolean;
-  isRestoring: boolean;
+  isRestoring?: boolean;
   progress: number;
   uploadError: string;
   removeError: string;
@@ -34,7 +34,7 @@ function formatBounds(bounds: DemMetadata["geographic_bounds"]): string {
 export default function DemUploadPanel({
   dem,
   isUploading,
-  isRestoring,
+  isRestoring = false,
   progress,
   uploadError,
   removeError,

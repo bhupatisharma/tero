@@ -75,6 +75,13 @@ describe("DEM upload and layer controls", () => {
     expect(screen.getByRole("alert").textContent).toContain("no valid elevation pixels");
   });
 
+  it("shows restore progress instead of the upload control while restoring", () => {
+    renderUploadPanel({ isRestoring: true });
+
+    expect(screen.getByRole("status").textContent).toContain("Restoring the previously uploaded DEM");
+    expect(screen.queryByLabelText("Choose a DEM GeoTIFF")).toBeNull();
+  });
+
   it("shows transfer progress and exposes upload cancellation", () => {
     const onCancelUpload = vi.fn();
     renderUploadPanel({ isUploading: true, progress: 43, onCancelUpload });
