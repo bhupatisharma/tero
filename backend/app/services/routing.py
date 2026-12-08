@@ -1,0 +1,508 @@
+from __future__ import annotations
+
+import heapq
+import math
+from collections import OrderedDict
+from functools import lru_cache
+from pathlib import Path
+
+import numpy as np
+import rasterio
+from pyproj import CRS, Transformer
+from pyproj.exceptions import ProjError
+from rasterio.windows import Window
+
+from app.models import GeographicPoint, RouteLineGeometry, RouteResponse
+from app.services.cost_map import CostMapProcessingError, _lock_for_dem, get_cost_map_state
+from app.services.routing_acceleration import astar as accelerated_astar
+
+ROUTE_BLOCK_SIZE = 128
+ROUTE_BLOCK_CACHE_SIZE = 16
+_DIRECTIONS = (
+    (-1, -1), (-1, 0), (-1, 1),
+    (0, -1),             (0, 1),
+    (1, -1),  (1, 0),    (1, 1),
+)
+
+
+class RouteCalculationError(ValueError):
+    pass
+
+
+class NoRouteError(RouteCalculationError):
+    pass
+
+
+class _CostRaster:
+    def __init__(self, dataset: rasterio.DatasetReader) -> None:
+        self.dataset = dataset
+        self.blocks: OrderedDict[tuple[int, int], np.ma.MaskedArray] = OrderedDict()
+
+    def minimum_valid_cost(self) -> float | None:
+        minimum = math.inf
+        for _, window in self.dataset.block_windows(1):
+            values = self.dataset.read(1, window=window, masked=True)
+            data = values.data
+            valid = (
+                ~np.ma.getmaskarray(values)
+                & np.isfinite(data)
+                & (data >= 0)
+                & (data <= 1)
+            )
+            if np.any(valid):
+                minimum = min(minimum, float(np.min(data[valid])))
+        return minimum if math.isfinite(minimum) else None
+
+    def cost(self, row: int, column: int) -> float | None:
+        block_row, block_column = row // ROUTE_BLOCK_SIZE, column // ROUTE_BLOCK_SIZE
+        key = (block_row, block_column)
+        values = self.blocks.get(key)
+        if values is None:
+            row_start = block_row * ROUTE_BLOCK_SIZE
+            column_start = block_column * ROUTE_BLOCK_SIZE
+            window = Window(
+                column_start,
+                row_start,
+                min(ROUTE_BLOCK_SIZE, self.dataset.width - column_start),
+                min(ROUTE_BLOCK_SIZE, self.dataset.height - row_start),
+            )
+            values = self.dataset.read(1, window=window, masked=True)
+            self.blocks[key] = values
+            if len(self.blocks) > ROUTE_BLOCK_CACHE_SIZE:
+                self.blocks.popitem(last=False)
+        else:
+            self.blocks.move_to_end(key)
+
+        value = values[row % ROUTE_BLOCK_SIZE, column % ROUTE_BLOCK_SIZE]
+        if np.ma.is_masked(value):
+            return None
+        cost = float(value)
+        if not math.isfinite(cost) or not 0 <= cost <= 1:
+            return None
+        return cost
+
+
+def _point_cell(
+    point: GeographicPoint,
+    dataset: rasterio.DatasetReader,
+    cost_raster: _CostRaster,
+    label: str,
+) -> tuple[int, int]:
+    try:
+        transformer = Transformer.from_crs(
+            CRS.from_epsg(4326), dataset.crs, always_xy=True
+        )
+        x, y = transformer.transform(point.longitude, point.latitude, errcheck=True)
+    except (ProjError, ValueError) as error:
+        raise RouteCalculationError(
+            f"The {label} point cannot be transformed to the cost raster CRS."
+        ) from error
+    if not math.isfinite(x) or not math.isfinite(y):
+        raise RouteCalculationError(
+            f"The {label} point cannot be transformed to the cost raster CRS."
+        )
+
+    row, column = dataset.index(x, y)
+    if not (0 <= row < dataset.height and 0 <= column < dataset.width):
+        raise RouteCalculationError(
+            f"The {label} point is outside the cost raster coverage. Select another location."
+        )
+    if cost_raster.cost(row, column) is None:
+        raise RouteCalculationError(
+            f"The {label} point is in a NoData or inaccessible cell. Select another location."
+        )
+    return row, column
+
+
+def _route_distance_function(
+    dataset: rasterio.DatasetReader, crs: CRS
+):
+    transform = dataset.transform
+    if crs.is_geographic:
+        to_geographic = Transformer.from_crs(crs, CRS.from_epsg(4326), always_xy=True)
+        geod = crs.get_geod()
+
+        @lru_cache(maxsize=16384)
+        def center(row: int, column: int) -> tuple[float, float]:
+            x, y = transform @ (column + 0.5, row + 0.5)
+            longitude, latitude = to_geographic.transform(x, y, errcheck=True)
+            return longitude, latitude
+
+        def distance(first: tuple[int, int], second: tuple[int, int]) -> float:
+            lon1, lat1 = center(*first)
+            lon2, lat2 = center(*second)
+            _, _, metres = geod.inv(lon1, lat1, lon2, lat2)
+            return abs(float(metres))
+
+        def geographic_coordinates(path: list[tuple[int, int]]) -> list[tuple[float, float]]:
+            return [center(row, column) for row, column in path]
+
+        return distance, geographic_coordinates
+
+    axes = crs.axis_info
+    x_scale = axes[0].unit_conversion_factor if axes else 1.0
+    y_scale = axes[1].unit_conversion_factor if len(axes) > 1 else x_scale
+    if not x_scale or not math.isfinite(x_scale) or not y_scale or not math.isfinite(y_scale):
+        raise RouteCalculationError("The cost raster CRS has unsupported linear units.")
+
+    def distance(first: tuple[int, int], second: tuple[int, int]) -> float:
+        delta_column = second[1] - first[1]
+        delta_row = second[0] - first[0]
+        delta_x = (transform.a * delta_column + transform.b * delta_row) * x_scale
+        delta_y = (transform.d * delta_column + transform.e * delta_row) * y_scale
+        return math.hypot(delta_x, delta_y)
+
+    to_geographic = Transformer.from_crs(crs, CRS.from_epsg(4326), always_xy=True)
+
+    def geographic_coordinates(path: list[tuple[int, int]]) -> list[tuple[float, float]]:
+        positions = [
+            transform @ (column + 0.5, row + 0.5)
+            for row, column in path
+        ]
+        longitudes, latitudes = to_geographic.transform(
+            [position[0] for position in positions],
+            [position[1] for position in positions],
+            errcheck=True,
+        )
+        return list(zip(longitudes, latitudes))
+
+    return distance, geographic_coordinates
+
+
+def _accelerated_costs(
+    dataset: rasterio.DatasetReader,
+) -> tuple[np.ndarray, float]:
+    raster = dataset.read(1, masked=True)
+    costs = np.ascontiguousarray(raster.data)
+    valid = np.isfinite(costs)
+    valid &= costs >= 0
+    valid &= costs <= 1
+    if np.ma.is_masked(raster):
+        valid &= ~np.ma.getmaskarray(raster)
+    if not np.any(valid):
+        raise RouteCalculationError("The combined cost raster contains no traversable cells.")
+    minimum_cost = float(np.min(costs, where=valid, initial=np.inf))
+    costs[~valid] = -1
+    return costs, minimum_cost
+
+
+def _accelerated_heuristic(
+    dataset: rasterio.DatasetReader,
+    crs: CRS,
+    goal: tuple[int, int],
+    minimum_cost: float,
+) -> np.ndarray:
+    transform = dataset.transform
+    heuristic = np.empty((dataset.height, dataset.width), dtype=np.float32)
+    columns = np.arange(dataset.width, dtype=np.float64) + 0.5
+
+    if crs.is_geographic:
+        to_geographic = Transformer.from_crs(crs, CRS.from_epsg(4326), always_xy=True)
+        geod = crs.get_geod()
+        goal_x, goal_y = transform @ (goal[1] + 0.5, goal[0] + 0.5)
+        goal_longitude, goal_latitude = to_geographic.transform(
+            goal_x, goal_y, errcheck=True
+        )
+        goal_longitudes = np.full(dataset.width, goal_longitude)
+        goal_latitudes = np.full(dataset.width, goal_latitude)
+        for row in range(dataset.height):
+            x = transform.a * columns + transform.b * (row + 0.5) + transform.c
+            y = transform.d * columns + transform.e * (row + 0.5) + transform.f
+            longitudes, latitudes = to_geographic.transform(x, y, errcheck=True)
+            _, _, distances = geod.inv(
+                longitudes,
+                latitudes,
+                goal_longitudes,
+                goal_latitudes,
+            )
+            distances = np.abs(distances) * minimum_cost
+            heuristic[row] = np.nextafter(
+                distances.astype(np.float32), np.float32(0)
+            )
+        return heuristic
+
+    axes = crs.axis_info
+    x_scale = axes[0].unit_conversion_factor if axes else 1.0
+    y_scale = axes[1].unit_conversion_factor if len(axes) > 1 else x_scale
+    goal_x, goal_y = transform @ (goal[1] + 0.5, goal[0] + 0.5)
+    for row in range(dataset.height):
+        x = (
+            transform.a * columns
+            + transform.b * (row + 0.5)
+            + transform.c
+            - goal_x
+        ) * x_scale
+        y = (
+            transform.d * columns
+            + transform.e * (row + 0.5)
+            + transform.f
+            - goal_y
+        ) * y_scale
+        distances = np.hypot(x, y) * minimum_cost
+        heuristic[row] = np.nextafter(
+            distances.astype(np.float32), np.float32(0)
+        )
+    return heuristic
+
+
+def _accelerated_step_distances(
+    dataset: rasterio.DatasetReader,
+    crs: CRS,
+    distance_between,
+) -> tuple[np.ndarray, bool] | None:
+    if crs.is_geographic:
+        transform = dataset.transform
+        if abs(transform.b) > 1e-14 or abs(transform.d) > 1e-14:
+            return None
+        distances = np.zeros((dataset.height, len(_DIRECTIONS)), dtype=np.float64)
+        center_column = dataset.width // 2
+        for row in range(dataset.height):
+            for index, (row_step, column_step) in enumerate(_DIRECTIONS):
+                next_row = row + row_step
+                if 0 <= next_row < dataset.height:
+                    distances[row, index] = distance_between(
+                        (row, center_column),
+                        (next_row, center_column + column_step),
+                    )
+        return distances, True
+
+    distances = np.array(
+        [
+            [
+                distance_between((0, 0), (row_step, column_step))
+                for row_step, column_step in _DIRECTIONS
+            ]
+        ],
+        dtype=np.float64,
+    )
+    return distances, False
+
+
+def _reconstruct_accelerated_path(
+    parents: np.ndarray,
+    start: tuple[int, int],
+    goal: tuple[int, int],
+    width: int,
+) -> list[tuple[int, int]]:
+    start_id = start[0] * width + start[1]
+    current_id = goal[0] * width + goal[1]
+    path = [current_id]
+    while current_id != start_id:
+        current_id = int(parents[current_id])
+        if current_id < 0:
+            raise NoRouteError("No valid path exists between the selected points.")
+        path.append(current_id)
+    path.reverse()
+    return [(node // width, node % width) for node in path]
+
+
+def _astar(
+    grid: _CostRaster,
+    start: tuple[int, int],
+    goal: tuple[int, int],
+    distance_between,
+    minimum_cost: float,
+) -> tuple[list[tuple[int, int]], float]:
+    width = grid.dataset.width
+    start_id = start[0] * width + start[1]
+    goal_id = goal[0] * width + goal[1]
+    g_score = {start_id: 0.0}
+    f_score = {start_id: minimum_cost * distance_between(start, goal)}
+    open_set = [(f_score[start_id], g_score[start_id], 0, start_id)]
+    sequence = 1
+    closed_set: set[int] = set()
+    parents: dict[int, int] = {}
+    directions = (
+        (-1, -1), (-1, 0), (-1, 1),
+        (0, -1),             (0, 1),
+        (1, -1),  (1, 0),    (1, 1),
+    )
+
+    while open_set:
+        _, current_g, _, current_id = heapq.heappop(open_set)
+        if current_id in closed_set or current_g != g_score.get(current_id):
+            continue
+        if current_id == goal_id:
+            path_ids = [goal_id]
+            while path_ids[-1] != start_id:
+                path_ids.append(parents[path_ids[-1]])
+            path_ids.reverse()
+            path = [(node // width, node % width) for node in path_ids]
+            return path, current_g
+        closed_set.add(current_id)
+        current = (current_id // width, current_id % width)
+        current_cost = grid.cost(*current)
+        if current_cost is None:
+            continue
+
+        for row_step, column_step in directions:
+            neighbor = (current[0] + row_step, current[1] + column_step)
+            if not (
+                0 <= neighbor[0] < grid.dataset.height
+                and 0 <= neighbor[1] < width
+            ):
+                continue
+            neighbor_cost = grid.cost(*neighbor)
+            if neighbor_cost is None:
+                continue
+            if row_step and column_step:
+                if (
+                    grid.cost(current[0] + row_step, current[1]) is None
+                    or grid.cost(current[0], current[1] + column_step) is None
+                ):
+                    continue
+
+            neighbor_id = neighbor[0] * width + neighbor[1]
+            if neighbor_id in closed_set:
+                continue
+            movement_distance = distance_between(current, neighbor)
+            edge_cost = movement_distance * (current_cost + neighbor_cost) / 2
+            tentative_g = current_g + edge_cost
+            if tentative_g >= g_score.get(neighbor_id, math.inf):
+                continue
+            parents[neighbor_id] = current_id
+            g_score[neighbor_id] = tentative_g
+            f_score[neighbor_id] = (
+                tentative_g + minimum_cost * distance_between(neighbor, goal)
+            )
+            heapq.heappush(
+                open_set, (f_score[neighbor_id], tentative_g, sequence, neighbor_id)
+            )
+            sequence += 1
+
+    raise NoRouteError("No valid path exists between the selected points.")
+
+
+def _calculate_route_unlocked(
+    dem_directory: Path,
+    dem_id: str,
+    start_point: GeographicPoint,
+    destination_point: GeographicPoint,
+) -> RouteResponse:
+    try:
+        state = get_cost_map_state(dem_directory, dem_id)
+    except CostMapProcessingError as error:
+        raise RouteCalculationError(f"The cost map is unavailable: {error}") from error
+    if not state.generated:
+        raise RouteCalculationError(
+            "No valid combined cost map is available. Generate or update the cost map before routing."
+        )
+
+    raster_path = dem_directory / "cost-map" / "combined.tif"
+    if not raster_path.is_file():
+        raise RouteCalculationError("The generated combined cost raster is unavailable.")
+
+    try:
+        with rasterio.open(raster_path) as dataset:
+            if (
+                dataset.count != 1
+                or dataset.crs is None
+                or dataset.transform.is_identity
+                or not all(math.isfinite(value) for value in dataset.transform)
+                or abs(
+                    dataset.transform.a * dataset.transform.e
+                    - dataset.transform.b * dataset.transform.d
+                ) < 1e-18
+                or dataset.width < 1
+                or dataset.height < 1
+            ):
+                raise RouteCalculationError(
+                    "The combined cost raster is invalid or has no usable georeferencing."
+                )
+            crs = CRS.from_user_input(dataset.crs)
+            dem_paths = sorted(dem_directory.glob("original.*"))
+            if not dem_paths:
+                raise RouteCalculationError("The uploaded DEM is unavailable.")
+            with rasterio.open(dem_paths[0]) as dem:
+                if (
+                    dem.crs is None
+                    or dem.width != dataset.width
+                    or dem.height != dataset.height
+                    or CRS.from_user_input(dem.crs) != crs
+                    or dem.transform != dataset.transform
+                ):
+                    raise RouteCalculationError(
+                        "The combined cost raster does not match the uploaded DEM grid."
+                    )
+            grid = _CostRaster(dataset)
+            start = _point_cell(start_point, dataset, grid, "start")
+            destination = _point_cell(destination_point, dataset, grid, "destination")
+            distance_between, geographic_coordinates = _route_distance_function(dataset, crs)
+            accelerated_steps = None
+            if dataset.width * dataset.height <= np.iinfo(np.int32).max:
+                accelerated_steps = _accelerated_step_distances(
+                    dataset, crs, distance_between
+                )
+            if accelerated_steps is None:
+                minimum_cost = grid.minimum_valid_cost()
+                if minimum_cost is None:
+                    raise RouteCalculationError(
+                        "The combined cost raster contains no traversable cells."
+                    )
+                path, accumulated_cost = _astar(
+                    grid, start, destination, distance_between, minimum_cost
+                )
+            else:
+                step_distances, step_distances_by_row = accelerated_steps
+                costs, minimum_cost = _accelerated_costs(dataset)
+                heuristic = _accelerated_heuristic(
+                    dataset, crs, destination, minimum_cost
+                )
+                row_steps = np.array(
+                    [direction[0] for direction in _DIRECTIONS], dtype=np.int8
+                )
+                column_steps = np.array(
+                    [direction[1] for direction in _DIRECTIONS], dtype=np.int8
+                )
+                parents, accumulated_cost, _ = accelerated_astar(
+                    costs,
+                    step_distances,
+                    step_distances_by_row,
+                    heuristic.ravel(),
+                    row_steps,
+                    column_steps,
+                    start[0] * dataset.width + start[1],
+                    destination[0] * dataset.width + destination[1],
+                )
+                if not math.isfinite(accumulated_cost):
+                    raise NoRouteError(
+                        "No valid path exists between the selected points."
+                    )
+                path = _reconstruct_accelerated_path(
+                    parents, start, destination, dataset.width
+                )
+            distance_m = sum(
+                distance_between(first, second)
+                for first, second in zip(path, path[1:])
+            )
+            coordinates = geographic_coordinates(path)
+            if len(coordinates) == 1:
+                coordinates.append(coordinates[0])
+            if any(
+                not math.isfinite(longitude) or not math.isfinite(latitude)
+                for longitude, latitude in coordinates
+            ):
+                raise RouteCalculationError(
+                    "The calculated route could not be transformed to geographic coordinates."
+                )
+            return RouteResponse(
+                geometry=RouteLineGeometry(coordinates=coordinates),
+                distance_m=distance_m,
+                accumulated_cost=accumulated_cost,
+            )
+    except (OSError, rasterio.errors.RasterioError, ProjError, ValueError) as error:
+        if isinstance(error, RouteCalculationError):
+            raise
+        raise RouteCalculationError(
+            f"The combined cost raster could not be read or routed: {error}"
+        ) from error
+
+
+def calculate_route(
+    dem_directory: Path,
+    dem_id: str,
+    start: GeographicPoint,
+    destination: GeographicPoint,
+) -> RouteResponse:
+    with _lock_for_dem(dem_directory):
+        return _calculate_route_unlocked(dem_directory, dem_id, start, destination)

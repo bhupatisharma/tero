@@ -12,6 +12,8 @@ from app.models import (
     CostMapRequest,
     CostMapState,
     DemMetadata,
+    RouteRequest,
+    RouteResponse,
     SupportingLayerStatus,
     SupportingLayersResponse,
 )
@@ -24,6 +26,7 @@ from app.services.cost_map import (
 from app.services.dem_processing import DemProcessingError, load_metadata, process_dem
 from app.services.layer_cache import LAYER_FILES, fetched_directory, initialize_status, load_status
 from app.services.layer_orchestration import fetch_one_layer, start_layer_fetches
+from app.services.routing import RouteCalculationError, calculate_route
 
 router = APIRouter(prefix="/dem", tags=["dem"])
 DEM_ID_PATTERN = re.compile(r"^[0-9a-f]{32}$")
@@ -211,6 +214,25 @@ def inspect_dem_cost_map(
     try:
         return inspect_cost_map(directory, dem_id, longitude, latitude)
     except CostMapProcessingError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+
+
+@router.post("/{dem_id}/route", response_model=RouteResponse)
+async def calculate_dem_route(
+    request: Request,
+    dem_id: str,
+    route: RouteRequest,
+) -> RouteResponse:
+    directory = _dem_directory(request, dem_id)
+    try:
+        return await run_in_threadpool(
+            calculate_route,
+            directory,
+            dem_id,
+            route.start,
+            route.destination,
+        )
+    except RouteCalculationError as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
 
 

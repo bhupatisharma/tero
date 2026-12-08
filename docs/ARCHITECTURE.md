@@ -2,16 +2,16 @@
 
 ## Overview
 
-The application is split into independently runnable frontend and backend projects. The React client owns the interface, map interactions, and API requests. FastAPI owns DEM validation, metadata extraction, coordinate transformations, hillshade generation, optional geographical data retrieval, and raster cost-map generation. Route planning and analysis beyond the Phase 4 cost surface are not included.
+The application is split into independently runnable frontend and backend projects. The React client owns the interface, map interactions, and API requests. FastAPI owns DEM validation, metadata extraction, coordinate transformations, hillshade generation, optional geographical data retrieval, raster cost-map generation, and Phase 5 A* routing from the generated combined raster. Restrictions and route analysis beyond the initial route are not included.
 
 ## Frontend
 
 - `frontend/src/App.tsx`: application state, header, and workspace composition.
 - `frontend/src/components/Map/`: MapLibre map lifecycle, controls, map events, marker, and resize observation.
-- `frontend/src/components/Sidebar/`: map readouts, DEM upload/metadata panel, cost configuration and control composition.
+- `frontend/src/components/Sidebar/`: map readouts, DEM upload/metadata panel, cost configuration, and route selection/results.
 - `frontend/src/components/LayerManager/`: base-map, DEM, support-layer and cost-layer visibility.
 - `frontend/src/components/StatusPanel/`: frontend, backend, and map status.
-- `frontend/src/services/`: backend URL validation, health checks, DEM upload/removal, supporting-layer and cost-map requests.
+- `frontend/src/services/`: backend URL validation, health checks, DEM upload/removal, supporting-layer, cost-map and routing requests.
 - `frontend/src/hooks/`: periodic health-check state.
 - `frontend/src/types/`: shared frontend API and geographic value shapes.
 
@@ -24,6 +24,8 @@ Vite reads `VITE_API_BASE_URL` and `VITE_MAP_STYLE_URL` from frontend environmen
 - `backend/app/api/routes/`: focused health and DEM route modules.
 - `backend/app/services/dem_processing.py`: Rasterio/PyProj processing, statistics, hillshade, and preview creation.
 - `backend/app/services/cost_map.py`: factor availability, DEM-grid alignment, normalized factor generation, cached weighted composition, and inspection.
+- `backend/app/services/routing.py`: CRS-aware point validation, raster metric preparation, eight-neighbour A*, and geographic route output.
+- `backend/app/services/routing_acceleration.py`: Numba-compiled indexed-heap A* search.
 - `backend/app/models.py`: Pydantic response models, including DEM metadata.
 - `backend/tests/`: endpoint behavior tests.
 
@@ -40,6 +42,12 @@ The processing service creates a single-band, georeferenced hillshade GeoTIFF us
 MapLibre adds the previews as independent image sources over the WGS84 bounds and draws the transformed footprint as a line. Uploading a located DEM fits the map to its extent. DEM and hillshade visibility are separate, hillshade opacity is adjustable, and base-map visibility changes only the basemap style layers. The map layer UI never assigns a location to an unreferenced dataset.
 
 DEM API: `POST /api/dem/upload`, `GET /api/dem/{dem_id}`, `GET /api/dem/{dem_id}/preview?layer=dem|hillshade`, `GET /api/dem/{dem_id}/hillshade`, and `DELETE /api/dem/{dem_id}`. Responses use Pydantic models; file responses expose generated raster/image content without exposing server paths.
+
+### Supporting Data Retrieval
+
+Sentinel-2 STAC search considers up to 100 candidates from the recent two-year interval and keeps the best-overlapping, lowest-cloud scene for each MGRS tile intersecting the DEM. B04, B08 and SCL are reprojected only into each selected scene's DEM-grid window; valid NDVI is combined in fixed-size windows through a temporary on-disk stack. This avoids repeating full-raster warps for every overlapping acquisition.
+
+OpenStreetMap queries use 0.5-degree WGS84 tiles and try alternate public Overpass endpoints. `TERO_OVERPASS_ENDPOINTS` can override the default comma-separated endpoint list. A provider failure disables that endpoint for the current layer fetch; incomplete tiled results are reported as failed rather than cached as complete coverage. Empty tiles are allowed. Public service availability, rate limits, Sentinel imagery coverage and cloud conditions remain external constraints and are not guaranteed for every global DEM.
 
 ### Phase 4 Cost Map
 
@@ -58,9 +66,17 @@ Cost-map API:
 - `GET /api/dem/{dem_id}/cost-map/preview?layer=combined|slope|landcover|roads|water_bodies|rivers|vegetation` serves bounded PNG overlays.
 - `GET /api/dem/{dem_id}/cost-map/inspect?longitude=...&latitude=...` returns normalized factor values, using `null` for missing values.
 
+### Phase 5 A* Routing
+
+The routing panel selects independent start and destination coordinates on the existing MapLibre map. The backend transforms WGS84 points into the actual `combined.tif` CRS, uses that raster's affine transform to find cells, and rejects points outside coverage or in NoData/invalid cells; points are never snapped to another cell. The selected cost preferences must match the generated cost map before routing is enabled.
+
+`POST /api/dem/{dem_id}/route` receives `start` and `destination` objects with longitude/latitude values. It verifies that the generated combined raster is current and aligned with the uploaded DEM, then calculates an eight-neighbour least-cost path. Each edge costs `distance × average(endpoint cell costs)`. Distances use the affine cell geometry and projected CRS unit conversions, or geodesic distance for geographic CRSs. NoData and values outside the normalized 0–1 cost range are inaccessible; diagonal moves require both adjacent orthogonal cells to be traversable. The admissible heuristic is the raster's minimum valid cost multiplied by direct distance to the goal; it becomes zero only when the raster minimum is zero. For north-up geographic rasters and projected rasters, a Numba-compiled A* implementation uses an indexed priority queue and dense typed score/parent arrays. Geographic rasters with rotation or shear use the Python fallback and bounded LRU raster reads.
+
+The response contains a WGS84 GeoJSON `LineString`, distance in metres, accumulated distance-weighted cost, and calculation status. MapLibre displays the route with distinct start/destination markers. The sidebar reports route metrics and explains missing cost maps, invalid points, and unreachable destinations. Cost-map generation and route calculation share the per-DEM lock, so routing waits for an active update and then uses the latest valid combined raster.
+
 ## Map Integration
 
-MapLibre GL JS renders a configurable style URL in the main workspace. The style supplies map sources and attribution; MapLibre supplies navigation controls, mouse/touch interaction, and map events. Clicks place a coordinate marker and update the sidebar readout. A `ResizeObserver` calls `map.resize()` when the map container changes dimensions.
+MapLibre GL JS renders a configurable style URL in the main workspace. The style supplies map sources and attribution; MapLibre supplies navigation controls, mouse/touch interaction, and map events. Clicks place a coordinate marker and update the sidebar readout; when a route selection mode is active, the click also sets or moves the corresponding start or destination marker. Route geometry is added as a GeoJSON source and line layer. A `ResizeObserver` calls `map.resize()` when the map container changes dimensions.
 
 The default style is OpenFreeMap Liberty (`https://tiles.openfreemap.org/styles/liberty`), an OpenStreetMap-derived vector basemap with roads, waterways, settlements, boundaries, and labels. It requires no API key. The style provides attribution, which MapLibre's attribution control displays automatically (© OpenMapTiles and OpenStreetMap contributors). Review [OpenFreeMap's terms](https://openfreemap.org/tos/); the public service currently offers no SLA. `VITE_MAP_STYLE_URL` keeps the style configurable without changing map behavior.
 

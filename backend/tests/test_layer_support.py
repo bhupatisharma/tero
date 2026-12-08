@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -11,6 +13,7 @@ from rasterio.transform import from_origin
 from shapely.geometry import LineString, box
 
 from app.providers import hydrography, osm_query, roads, vegetation
+from app.services import layer_cache
 from app.services.layer_cache import initialize_status, load_status, status_path, update_status
 from app.services.layer_orchestration import fetch_one_layer
 
@@ -55,20 +58,29 @@ def test_ndvi_writes_georeferenced_data_and_masks_nonclear_scl(
 
     item = SimpleNamespace(
         id="local-test-scene",
+        geometry=box(73.0, 19.96, 73.02, 20.0).__geo_interface__,
+        properties={"s2:mgrs_tile": "43SDU", "eo:cloud_cover": 5},
         assets={
             "B04": SimpleNamespace(href=str(red)),
             "B08": SimpleNamespace(href=str(nir)),
             "SCL": SimpleNamespace(href=str(scl)),
         },
     )
+    second_item = SimpleNamespace(
+        id="local-test-scene-2",
+        geometry=item.geometry,
+        properties={"s2:mgrs_tile": "43SDU", "eo:cloud_cover": 10},
+        assets=item.assets,
+    )
 
     class Search:
         def items(self):
-            return iter([item])
+            return iter([item, second_item])
 
     class Catalog:
         def search(self, **kwargs):
-            assert kwargs["max_items"] == vegetation.MAX_SCENES
+            assert kwargs["max_items"] == vegetation.MAX_CANDIDATE_SCENES
+            assert kwargs["query"] == {"eo:cloud_cover": {"lt": 95}}
             return Search()
 
     def open_catalog(url, stac_io):
@@ -91,6 +103,38 @@ def test_ndvi_writes_georeferenced_data_and_masks_nonclear_scl(
         assert np.isclose(values[0, 0], 0.5)
         assert values[0, 1] == dataset.nodata
         assert values[0, 2] == dataset.nodata
+        assert np.isclose(values[1, 1], 0.5)
+        assert values[1, 3] == dataset.nodata
+
+
+def test_ndvi_selects_covering_low_cloud_scenes_per_mgrs_tile() -> None:
+    footprint = box(0.0, 0.0, 10.0, 10.0)
+    items = [
+        SimpleNamespace(
+            id="tile-a-cloudy",
+            geometry=footprint.__geo_interface__,
+            properties={"s2:mgrs_tile": "43SDU", "eo:cloud_cover": 60},
+        ),
+        SimpleNamespace(
+            id="tile-a-medium",
+            geometry=box(0.0, 0.0, 2.0, 10.0).__geo_interface__,
+            properties={"s2:mgrs_tile": "43SDU", "eo:cloud_cover": 8},
+        ),
+        SimpleNamespace(
+            id="tile-a-clear",
+            geometry=footprint.__geo_interface__,
+            properties={"s2:mgrs_tile": "43SDU", "eo:cloud_cover": 2},
+        ),
+        SimpleNamespace(
+            id="tile-b-clear",
+            geometry=footprint.__geo_interface__,
+            properties={"s2:mgrs_tile": "43SDT", "eo:cloud_cover": 5},
+        ),
+    ]
+
+    selected = vegetation._select_best_scene_per_tile(items, footprint)
+
+    assert [item.id for item in selected] == ["tile-a-clear", "tile-b-clear"]
 
 
 def test_osm_providers_query_full_footprint_and_write_geojson(
@@ -189,7 +233,9 @@ def test_osm_worker_returns_provider_error(monkeypatch, tmp_path: Path) -> None:
             pass
 
     def fail_query(polygon, tags):
-        raise ConnectionError(f"network unreachable for {polygon.area} area and {len(tags)} tag")
+        raise ConnectionError(
+            f"network unreachable for {polygon.area} area and {len(tags)} tag\nprovider detail"
+        )
 
     connection = Connection()
     monkeypatch.setattr(osm_query.ox.settings, "overpass_rate_limit", True)
@@ -206,6 +252,7 @@ def test_osm_worker_returns_provider_error(monkeypatch, tmp_path: Path) -> None:
 
     assert connection.message[0] == 0
     assert connection.message[1].startswith("ConnectionError: network unreachable")
+    assert "provider detail" in connection.message[1]
 
 
 def test_osm_worker_serializes_geojson_with_crs(monkeypatch, tmp_path: Path) -> None:
@@ -246,6 +293,84 @@ def test_osm_worker_serializes_geojson_with_crs(monkeypatch, tmp_path: Path) -> 
     result = gpd.read_file(output)
     assert result.crs.to_epsg() == 4326
     assert result.geometry.iloc[0].length > 0
+
+
+def test_osm_worker_fails_over_when_an_endpoint_fails(monkeypatch, tmp_path: Path) -> None:
+    class Connection:
+        message = None
+
+        def send(self, value):
+            self.message = value
+
+        def close(self):
+            pass
+
+    frames = gpd.GeoDataFrame(
+        {"highway": ["residential"], "geometry": [LineString([(73.01, 19.97), (73.03, 19.99)])]},
+        crs="EPSG:4326",
+    )
+    endpoints = ("https://first.example/api", "https://second.example/api")
+    calls = []
+
+    def query(polygon, tags):
+        assert polygon.is_valid
+        calls.append(osm_query.ox.settings.overpass_url)
+        if len(calls) == 1:
+            raise ConnectionError("provider unavailable")
+        return frames
+
+    monkeypatch.setattr(osm_query, "OVERPASS_ENDPOINTS", endpoints)
+    monkeypatch.setattr(osm_query.ox.settings, "overpass_url", endpoints[0])
+    monkeypatch.setattr(osm_query.ox, "features_from_polygon", query)
+    output = tmp_path / "roads.geojson"
+    connection = Connection()
+
+    osm_query._query_worker(
+        box(73.0, 19.96, 73.04, 20.0).wkt,
+        {"highway": True},
+        str(output),
+        connection,
+    )
+
+    assert calls == list(endpoints)
+    assert connection.message == (1, None)
+
+
+def test_osm_worker_treats_no_matching_features_as_empty_tile(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    class Connection:
+        message = None
+
+        def send(self, value):
+            self.message = value
+
+        def close(self):
+            pass
+
+    def no_features(polygon, tags):
+        raise osm_query.ox._errors.InsufficientResponseError(
+            "No matching features. Check query location, tags, and log."
+        )
+
+    monkeypatch.setattr(osm_query, "OVERPASS_ENDPOINTS", ("https://first.example/api",))
+    monkeypatch.setattr(
+        osm_query.ox.settings,
+        "overpass_url",
+        "https://first.example/api",
+    )
+    monkeypatch.setattr(osm_query.ox, "features_from_polygon", no_features)
+    connection = Connection()
+
+    osm_query._query_worker(
+        box(73.0, 19.96, 73.04, 20.0).wkt,
+        {"highway": True},
+        str(tmp_path / "roads.geojson"),
+        connection,
+    )
+
+    assert connection.message == (0, None)
 
 
 def test_osm_query_timeout_terminates_worker(monkeypatch) -> None:
@@ -318,6 +443,32 @@ def test_interrupted_layer_work_is_reported_as_failed(tmp_path: Path) -> None:
 
     assert status["vegetation"]["status"] == "failed"
     assert "interrupted" in status["vegetation"]["error"]
+
+
+def test_stale_layer_work_from_current_process_is_reported_as_failed(tmp_path: Path) -> None:
+    fetched = tmp_path / "fetched"
+    fetched.mkdir()
+    status_path(tmp_path).write_text(
+        json.dumps(
+            {
+                "landcover": {
+                    "name": "landcover",
+                    "status": "processing",
+                    "source": "ESA WorldCover",
+                    "worker_instance": layer_cache._PROCESS_INSTANCE_ID,
+                    "updated_at": (
+                        datetime.now(timezone.utc) - timedelta(hours=1)
+                    ).isoformat(),
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    status = initialize_status(tmp_path)
+
+    assert status["landcover"]["status"] == "failed"
+    assert "interrupted" in status["landcover"]["error"]
 
 
 def test_provider_network_error_transitions_to_failed(

@@ -1,5 +1,5 @@
 import json
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from threading import RLock
 from uuid import uuid4
@@ -8,6 +8,7 @@ from uuid import uuid4
 _STATUS_LOCK = RLock()
 _PROCESS_INSTANCE_ID = uuid4().hex
 _IN_PROGRESS_STATUSES = {"fetching", "processing"}
+_STALE_AFTER = timedelta(minutes=30)
 
 LAYER_FILES = {
     "vegetation": "ndvi.tif",
@@ -42,10 +43,19 @@ def initialize_status(dem_directory: Path) -> dict:
             row = current.setdefault(name, {"name": name, "status": "pending", "source": source})
             row.setdefault("name", name)
             row["source"] = source
-            if (
-                row.get("status") in _IN_PROGRESS_STATUSES
-                and row.get("worker_instance") != _PROCESS_INSTANCE_ID
-            ):
+            updated_at = row.get("updated_at")
+            try:
+                last_updated = datetime.fromisoformat(updated_at)
+            except (TypeError, ValueError):
+                last_updated = None
+            if last_updated is not None and last_updated.tzinfo is None:
+                last_updated = last_updated.replace(tzinfo=timezone.utc)
+            stale = (
+                row.get("worker_instance") != _PROCESS_INSTANCE_ID
+                or last_updated is None
+                or datetime.now(timezone.utc) - last_updated > _STALE_AFTER
+            )
+            if row.get("status") in _IN_PROGRESS_STATUSES and stale:
                 row.update(
                     status="failed",
                     error="The previous fetch was interrupted; refresh this layer to retry.",

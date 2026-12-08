@@ -73,7 +73,7 @@ python -m uvicorn app.main:app --app-dir backend --reload
 
 The API is available at `http://127.0.0.1:8000`. Check `http://127.0.0.1:8000/api/health` or open the interactive API docs at `http://127.0.0.1:8000/docs`.
 
-DEM uploads accept single-band `.tif` and `.tiff` rasters that Rasterio can open. The API validates the raster contents, extracts CRS and elevation statistics, stores the original, creates a georeferenced hillshade, and serves downsampled map previews. Uploads are limited to 512 MB by default. Configure `DEM_MAX_UPLOAD_SIZE_MB` to change the limit and `DEM_STORAGE_DIR` to change the local storage directory. The default storage directory is `backend/data/dems`.
+DEM uploads accept single-band `.tif` and `.tiff` rasters that Rasterio can open. The API validates the raster contents, extracts CRS and elevation statistics, stores the original, creates a georeferenced hillshade, and serves downsampled map previews. Uploads are limited to 512 MB by default. Configure `DEM_MAX_UPLOAD_SIZE_MB` to change the limit and `DEM_STORAGE_DIR` to change the local storage directory. The default storage directory is `backend/data/dems`, resolved relative to the backend package so it works from either the repository root or `backend/`. The frontend remembers the active DEM ID in browser storage and restores it on reload while the backend still has that DEM.
 
 The DEM endpoints are `POST /api/dem/upload`, `GET /api/dem/{dem_id}`, `GET /api/dem/{dem_id}/preview?layer=dem|hillshade`, `GET /api/dem/{dem_id}/hillshade`, and `DELETE /api/dem/{dem_id}`. A raster with missing CRS or geotransform is retained with a warning but is not placed on the map.
 
@@ -109,7 +109,7 @@ Install the additional backend dependencies with:
 python -m pip install -r backend/requirements.txt
 ```
 
-Provider failures are isolated and shown in the TERO layer manager. Sentinel-2 searches and signed asset reads have bounded retries/timeouts, SCL masking retains only clear classes, and multi-scene NDVI medians are written in blocks through a temporary on-disk stack. OSMnx queries use the complete DEM polygon and run with a hard timeout; empty results and network errors are reported as failures. Interrupted fetches are recovered as failed instead of remaining in `processing`.
+Provider failures are isolated and shown in the TERO layer manager. Sentinel-2 searches inspect up to 100 candidates and select the best-overlapping, lowest-cloud scene per intersecting MGRS tile; each scene is reprojected only over its overlap with the DEM, and the NDVI median is assembled in blocks through a temporary on-disk stack. OSMnx requests split large footprints into 0.5-degree tiles and try alternate public Overpass endpoints. Set `TERO_OVERPASS_ENDPOINTS` to a comma-separated list of alternative Overpass API base URLs if the defaults are unavailable. A layer is not published if any tile query fails, and interrupted fetches are recovered as failed instead of remaining in `processing`. Sentinel-2 coverage/cloud conditions and public Overpass availability vary by location and time, so worldwide data availability cannot be guaranteed.
 
 ## Phase 4: Raster cost map
 
@@ -122,6 +122,14 @@ Every factor cost is normalized to 0–1, with larger values representing greate
 Cost preferences are submitted to `POST /api/dem/{dem_id}/cost-map` as `factors` (an `enabled` flag and a 0–100 `weight` for every factor) and optional `landcover_class_costs` (ESA class values mapped to 0–1 costs). `GET /api/dem/{dem_id}/cost-map` reports availability, provenance and generated factors. Preview images are available from `GET /api/dem/{dem_id}/cost-map/preview?layer=combined|slope|landcover|roads|water_bodies|rivers|vegetation`; click-to-inspect uses `GET /api/dem/{dem_id}/cost-map/inspect?longitude=...&latitude=...`.
 
 Cost-map factors and preferences are cached per uploaded DEM ID under `backend/data/dems/{dem_id}/cost-map/`. Changing weights reuses those generated factors; uploading the same file again creates a new DEM ID and does not reuse the previous upload's cache. The current sidebar does not restore an active DEM after a browser reload, although its files remain on disk until removed. Replacing or removing the active DEM requests deletion of its stored files.
+
+## Phase 5: Start/destination selection and A* routing
+
+Generate or update the combined cost map after changing factor weights, then use **Least-cost route** in the sidebar. Choose **Select start point** or **Select destination** and click the map; selecting a mode again lets you move that marker. Start and destination coordinates are shown separately, and either point can be cleared and selected again.
+
+Routing uses `POST /api/dem/{dem_id}/route` and the current Phase 4 `combined.tif`; it does not use a straight line or an external routing service. The backend transforms the map coordinates into the raster's actual CRS, rejects points outside raster coverage or in NoData/inaccessible cells, and runs an optimal eight-directional grid search. Edge cost is movement distance multiplied by the average cost of its two cells. Projected raster units are converted to metres; geographic rasters use ellipsoidal geodesic distances. Diagonal corner-cutting is blocked. Route length, accumulated cost, and a WGS84 GeoJSON line are returned and drawn on the map.
+
+Costs are soft normalized values from 0 to 1; cells with NoData or values outside that range are impassable. The route distance follows raster cell centres, so the displayed line can end within the selected start/destination cells rather than exactly at the clicked pixel location. A* uses the raster's minimum valid cost times direct geographic distance as its admissible heuristic; when that minimum is zero, it safely falls back to a zero heuristic. The grid search is JIT-compiled with Numba to keep large rasters practical without sacrificing optimality.
 
 ## Checks
 
@@ -144,4 +152,4 @@ GitHub Actions runs frontend and backend checks on Ubuntu and Windows. Windows i
 
 ## Scope
 
-Phases 1–4 provide the map workspace, DEM ingestion and previews, optional geographical data, and a dynamic weighted cost surface. A* routing, start/destination selection, geographical restrictions, alternative routes, multi-band DEM interpretation, and 3D terrain rendering remain out of scope. See [docs/IMPLEMENTATION_STATUS.md](docs/IMPLEMENTATION_STATUS.md) for completed work and limitations.
+Phases 1–5 provide the map workspace, DEM ingestion and previews, optional geographical data, a dynamic weighted cost surface, and single-route A* planning. Geographical restrictions, alternative routes, multi-band DEM interpretation, detailed route statistics, and 3D terrain rendering remain out of scope. See [docs/IMPLEMENTATION_STATUS.md](docs/IMPLEMENTATION_STATUS.md) for completed work and limitations.

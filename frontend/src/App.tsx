@@ -3,7 +3,9 @@ import MapView from "./components/Map/MapView";
 import Sidebar from "./components/Sidebar/Sidebar";
 import { useBackendHealth } from "./hooks/useBackendHealth";
 import {
+  calculateRoute,
   deleteDem,
+  fetchDem,
   fetchCostMapInspection,
   fetchCostMapState,
   fetchSupportingLayers,
@@ -17,10 +19,34 @@ import type {
   DemMetadata,
   GeographicCoordinates,
   MapState,
+  RouteResult,
+  RouteSelectionMode,
   SupportingLayersResponse,
 } from "./types/api";
 
+function preferencesMatchCostMap(
+  preferences: CostMapPreferences | null,
+  state: CostMapState | null,
+): boolean {
+  if (!preferences || !state?.generated) return false;
+  for (const [name, factor] of Object.entries(state.factors)) {
+    const preference = preferences.factors[name];
+    if (
+      !preference ||
+      preference.enabled !== factor.enabled ||
+      preference.weight !== factor.weight
+    ) return false;
+  }
+  const savedClasses = state.landcover_class_costs;
+  const selectedClasses = preferences.landcover_class_costs;
+  return (
+    Object.keys(savedClasses).length === Object.keys(selectedClasses).length &&
+    Object.entries(savedClasses).every(([classId, cost]) => selectedClasses[classId] === cost)
+  );
+}
+
 const DEFAULT_MAP_STYLE = "https://tiles.openfreemap.org/styles/liberty";
+const ACTIVE_DEM_STORAGE_KEY = "tero.activeDemId";
 
 function resolveMapStyle(configuredStyle: string | undefined): { url: string | null; error: string | null } {
   const value = configuredStyle === undefined ? DEFAULT_MAP_STYLE : configuredStyle.trim();
@@ -59,6 +85,9 @@ export default function App() {
   const [baseMapVisible, setBaseMapVisible] = useState(true);
   const [dem, setDem] = useState<DemMetadata | null>(null);
   const [demUploading, setDemUploading] = useState(false);
+  const [demRestoring, setDemRestoring] = useState(
+    () => Boolean(window.localStorage.getItem(ACTIVE_DEM_STORAGE_KEY)),
+  );
   const [demProgress, setDemProgress] = useState(0);
   const [demUploadError, setDemUploadError] = useState("");
   const [demRemoveError, setDemRemoveError] = useState("");
@@ -88,10 +117,48 @@ export default function App() {
   const [costError, setCostError] = useState("");
   const [costInspection, setCostInspection] = useState<CostMapInspection | null>(null);
   const [costInspectionError, setCostInspectionError] = useState("");
+  const [routeStart, setRouteStart] = useState<GeographicCoordinates | null>(null);
+  const [routeDestination, setRouteDestination] = useState<GeographicCoordinates | null>(null);
+  const [routeSelectionMode, setRouteSelectionMode] = useState<RouteSelectionMode>(null);
+  const [routeResult, setRouteResult] = useState<RouteResult | null>(null);
+  const [routeCalculating, setRouteCalculating] = useState(false);
+  const [routeStatus, setRouteStatus] = useState("");
+  const [routeError, setRouteError] = useState("");
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const uploadControllerRef = useRef<AbortController | null>(null);
   const costMapRef = useRef<CostMapState | null>(null);
   const costRequestVersionRef = useRef(0);
+  const routeRequestVersionRef = useRef(0);
+  const invalidateRouteCalculation = () => {
+    routeRequestVersionRef.current += 1;
+    setRouteCalculating(false);
+  };
+  const costPreferencesDirty = Boolean(
+    costMap?.generated && !preferencesMatchCostMap(costPreferences, costMap),
+  );
+
+  useEffect(() => {
+    const savedDemId = window.localStorage.getItem(ACTIVE_DEM_STORAGE_KEY);
+    if (!savedDemId) return;
+    let cancelled = false;
+    void fetchDem(savedDemId)
+      .then((savedDem) => {
+        if (cancelled) return;
+        setDem(savedDem);
+        setDemUploadError("");
+      })
+      .catch((error: unknown) => {
+        if (!cancelled) {
+          setDemUploadError(error instanceof Error ? error.message : "Could not restore the saved DEM.");
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setDemRestoring(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   useEffect(() => {
     costRequestVersionRef.current += 1;
@@ -123,8 +190,15 @@ export default function App() {
       costMapRef.current = null;
       setCostMap(null);
       setCostPreferences(null);
+      setRouteStart(null);
+      setRouteDestination(null);
+      setRouteSelectionMode(null);
+      setRouteResult(null);
+      setRouteStatus("");
+      setRouteError("");
       setCostInspection(null);
       setCostError("");
+      invalidateRouteCalculation();
       return;
     }
     let cancelled = false;
@@ -211,7 +285,15 @@ export default function App() {
       setCostPreferences(null);
       setCostInspection(null);
       setCostError("");
+      invalidateRouteCalculation();
       setDem(uploadedDem);
+      window.localStorage.setItem(ACTIVE_DEM_STORAGE_KEY, uploadedDem.dem_id);
+      setRouteStart(null);
+      setRouteDestination(null);
+      setRouteSelectionMode(null);
+      setRouteResult(null);
+      setRouteStatus("");
+      setRouteError("");
       if (previousDem) void deleteDem(previousDem.dem_id).catch(() => undefined);
       setDemVisible(true);
       setHillshadeVisible(true);
@@ -232,6 +314,8 @@ export default function App() {
     setDemRemoveError("");
     try {
       await deleteDem(dem.dem_id);
+      window.localStorage.removeItem(ACTIVE_DEM_STORAGE_KEY);
+      invalidateRouteCalculation();
       setDem(null);
       costMapRef.current = null;
       setCostMap(null);
@@ -249,8 +333,12 @@ export default function App() {
   const handleGenerateCostMap = async () => {
     if (!dem || !costPreferences) return;
     costRequestVersionRef.current += 1;
+    invalidateRouteCalculation();
     setCostError("");
     setCostGenerating(true);
+    setRouteResult(null);
+    setRouteError("");
+    setRouteStatus("Updating the combined cost map; calculate a new route when it is ready.");
     try {
       const result = await updateCostMap(dem.dem_id, costPreferences);
       costMapRef.current = result;
@@ -258,11 +346,86 @@ export default function App() {
       setCostPreferences(preferencesFromState(result));
       setCostVisible(true);
       setCostFactorVisibility({});
+      setRouteStatus("Cost map updated; new routes will use the latest combined raster.");
     } catch (error) {
       setCostError(error instanceof Error ? error.message : "Cost-map generation failed.");
+      setRouteStatus("Cost-map update failed. The selected preferences have not been applied.");
     } finally {
       setCostGenerating(false);
     }
+  };
+
+  const handleCostPreferencesChange = (preferences: CostMapPreferences) => {
+    setCostPreferences(preferences);
+    invalidateRouteCalculation();
+    if (routeResult || routeCalculating) {
+      setRouteResult(null);
+      setRouteStatus("Cost preferences changed; the previous route was cleared. Update the cost map before routing.");
+    }
+  };
+
+  const handleRouteStartSelect = (coordinates: GeographicCoordinates) => {
+    invalidateRouteCalculation();
+    setRouteStart(coordinates);
+    setRouteResult(null);
+    setRouteError("");
+    setRouteStatus("Start point selected. Calculate a route when both points are valid.");
+  };
+
+  const handleRouteDestinationSelect = (coordinates: GeographicCoordinates) => {
+    invalidateRouteCalculation();
+    setRouteDestination(coordinates);
+    setRouteResult(null);
+    setRouteError("");
+    setRouteStatus("Destination selected. Calculate a route when both points are valid.");
+  };
+
+  const handleRouteStartClear = () => {
+    invalidateRouteCalculation();
+    setRouteStart(null);
+    setRouteResult(null);
+    setRouteError("");
+    setRouteStatus("Start point cleared. Select a new location on the map.");
+  };
+
+  const handleRouteDestinationClear = () => {
+    invalidateRouteCalculation();
+    setRouteDestination(null);
+    setRouteResult(null);
+    setRouteError("");
+    setRouteStatus("Destination cleared. Select a new location on the map.");
+  };
+
+  const handleCalculateRoute = async () => {
+    if (!dem || !routeStart || !routeDestination) return;
+    if (costGenerating || costPreferencesDirty || !costMap?.generated) {
+      setRouteError("Generate the current cost-map preferences before calculating a route.");
+      return;
+    }
+    setRouteCalculating(true);
+    setRouteError("");
+    setRouteResult(null);
+    setRouteStatus("Calculating a least-cost route on the combined raster…");
+    const requestVersion = ++routeRequestVersionRef.current;
+    try {
+      const result = await calculateRoute(dem.dem_id, routeStart, routeDestination);
+      if (requestVersion !== routeRequestVersionRef.current) return;
+      setRouteResult(result);
+      setRouteStatus("Route calculated using the current combined cost raster.");
+    } catch (error) {
+      if (requestVersion !== routeRequestVersionRef.current) return;
+      setRouteError(error instanceof Error ? error.message : "Route calculation failed.");
+      setRouteStatus("Route calculation failed.");
+    } finally {
+      if (requestVersion === routeRequestVersionRef.current) setRouteCalculating(false);
+    }
+  };
+
+  const handleClearRoute = () => {
+    invalidateRouteCalculation();
+    setRouteResult(null);
+    setRouteError("");
+    setRouteStatus("Route cleared. The selected points are ready for another calculation.");
   };
 
   return (
@@ -304,6 +467,7 @@ export default function App() {
           onBaseMapVisibleChange={setBaseMapVisible}
           dem={dem}
           demUploading={demUploading}
+          demRestoring={demRestoring}
           demProgress={demProgress}
           demUploadError={demUploadError}
           demRemoveError={demRemoveError}
@@ -337,8 +501,21 @@ export default function App() {
           costError={costError}
           costInspectionError={costInspectionError}
           costGenerating={costGenerating}
-          onCostPreferencesChange={setCostPreferences}
+          onCostPreferencesChange={handleCostPreferencesChange}
           onGenerateCostMap={() => void handleGenerateCostMap()}
+          routeStart={routeStart}
+          routeDestination={routeDestination}
+          routeSelectionMode={routeSelectionMode}
+          routeResult={routeResult}
+          costMapDirty={costPreferencesDirty}
+          routeCalculating={routeCalculating}
+          routeStatus={routeStatus}
+          routeError={routeError}
+          onRouteSelectionModeChange={setRouteSelectionMode}
+          onRouteStartClear={handleRouteStartClear}
+          onRouteDestinationClear={handleRouteDestinationClear}
+          onCalculateRoute={() => void handleCalculateRoute()}
+          onClearRoute={handleClearRoute}
           isOpen={sidebarOpen}
         />
         <section className="map-workspace" aria-label="Map view">
@@ -356,10 +533,16 @@ export default function App() {
             costMap={costMap}
             costVisible={costVisible}
             costFactorVisibility={costFactorVisibility}
+            routeStart={routeStart}
+            routeDestination={routeDestination}
+            routeSelectionMode={routeSelectionMode}
+            routeResult={routeResult}
             onMapStateChange={updateMapState}
             onZoomChange={setZoom}
             onCursorChange={setCursorCoordinates}
             onLocationSelect={setSelectedCoordinates}
+            onRouteStartSelect={handleRouteStartSelect}
+            onRouteDestinationSelect={handleRouteDestinationSelect}
           />
           <div className="map-readout" aria-live="polite">
             <span className="readout-icon" aria-hidden="true">+</span>

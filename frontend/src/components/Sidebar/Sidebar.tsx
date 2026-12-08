@@ -1,6 +1,7 @@
 import LayerManager from "../LayerManager/LayerManager";
 import CostConfigurationPanel from "./CostConfigurationPanel";
 import DemUploadPanel from "./DemUploadPanel";
+import RoutingPanel from "./RoutingPanel";
 import StatusPanel from "../StatusPanel/StatusPanel";
 import type {
   BackendHealth,
@@ -10,6 +11,8 @@ import type {
   DemMetadata,
   GeographicCoordinates,
   MapState,
+  RouteResult,
+  RouteSelectionMode,
   SupportingLayersResponse,
 } from "../../types/api";
 
@@ -24,6 +27,7 @@ interface SidebarProps {
   onBaseMapVisibleChange: (visible: boolean) => void;
   dem: DemMetadata | null;
   demUploading: boolean;
+  demRestoring: boolean;
   demProgress: number;
   demUploadError: string;
   demRemoveError: string;
@@ -53,6 +57,19 @@ interface SidebarProps {
   costGenerating: boolean;
   onCostPreferencesChange: (preferences: CostMapPreferences) => void;
   onGenerateCostMap: () => void;
+  routeStart: GeographicCoordinates | null;
+  routeDestination: GeographicCoordinates | null;
+  routeSelectionMode: RouteSelectionMode;
+  routeResult: RouteResult | null;
+  costMapDirty: boolean;
+  routeCalculating: boolean;
+  routeStatus: string;
+  routeError: string;
+  onRouteSelectionModeChange: (mode: RouteSelectionMode) => void;
+  onRouteStartClear: () => void;
+  onRouteDestinationClear: () => void;
+  onCalculateRoute: () => void;
+  onClearRoute: () => void;
   isOpen: boolean;
 }
 
@@ -114,6 +131,7 @@ export default function Sidebar(props: SidebarProps) {
       <DemUploadPanel
         dem={props.dem}
         isUploading={props.demUploading}
+        isRestoring={props.demRestoring}
         progress={props.demProgress}
         uploadError={props.demUploadError}
         removeError={props.demRemoveError}
@@ -133,10 +151,28 @@ export default function Sidebar(props: SidebarProps) {
         onPreferencesChange={props.onCostPreferencesChange}
         onGenerate={props.onGenerateCostMap}
       />
+      <RoutingPanel
+        demId={props.dem?.dem_id ?? null}
+        costMapGenerated={Boolean(props.costMap?.generated)}
+        costMapGenerating={props.costGenerating}
+        costMapDirty={props.costMapDirty}
+        start={props.routeStart}
+        destination={props.routeDestination}
+        selectionMode={props.routeSelectionMode}
+        route={props.routeResult}
+        isCalculating={props.routeCalculating}
+        status={props.routeStatus}
+        error={props.routeError}
+        onSelectionModeChange={props.onRouteSelectionModeChange}
+        onStartClear={props.onRouteStartClear}
+        onDestinationClear={props.onRouteDestinationClear}
+        onCalculate={props.onCalculateRoute}
+        onRouteClear={props.onClearRoute}
+      />
       <StatusPanel backend={props.backend} mapState={props.mapState} mapDetail={props.mapDetail} />
       <div className="sidebar-footer">
         <span className="footer-rule" />
-        <span>TERO / COST ANALYSIS / PHASE 04</span>
+        <span>TERO / COST ANALYSIS / ROUTING / PHASE 05</span>
       </div>
     </aside>
   );

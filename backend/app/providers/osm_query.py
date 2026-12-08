@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from multiprocessing import get_context
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -7,11 +8,31 @@ from threading import Lock
 
 import geopandas as gpd
 import osmnx as ox
+import pandas as pd
 from shapely import wkt
 from shapely.geometry import Polygon
 
 
-OSM_QUERY_TIMEOUT_SECONDS = 90
+DEFAULT_OVERPASS_ENDPOINTS = (
+    "https://overpass.kumi.systems/api",
+    "https://overpass.private.coffee/api",
+    "https://overpass-api.de/api",
+)
+_configured_endpoints = os.getenv("TERO_OVERPASS_ENDPOINTS")
+OVERPASS_ENDPOINTS = tuple(
+    endpoint.strip().rstrip("/")
+    for endpoint in (
+        _configured_endpoints.split(",")
+        if _configured_endpoints is not None
+        else DEFAULT_OVERPASS_ENDPOINTS
+    )
+    if endpoint.strip()
+)
+if not OVERPASS_ENDPOINTS:
+    raise ValueError("TERO_OVERPASS_ENDPOINTS must contain at least one endpoint URL")
+OSM_QUERY_TILE_SIZE_DEGREES = 0.5
+OSM_REQUEST_TIMEOUT_SECONDS = 12
+OSM_QUERY_TIMEOUT_SECONDS = 120
 _query_lock = Lock()
 
 
@@ -22,15 +43,60 @@ def _query_worker(
     connection,
 ) -> None:
     try:
+        from app.geospatial.footprint import split_aoi
+
         ox.settings.overpass_rate_limit = False
-        ox.settings.requests_timeout = 30
-        ox.settings.overpass_settings = "[out:json][timeout:45]"
-        features = ox.features_from_polygon(wkt.loads(polygon_wkt), tags)
-        if features is None or features.empty:
+        ox.settings.requests_timeout = OSM_REQUEST_TIMEOUT_SECONDS
+        ox.settings.overpass_settings = "[out:json][timeout:10]"
+        tiles = split_aoi(wkt.loads(polygon_wkt), OSM_QUERY_TILE_SIZE_DEGREES)
+        unavailable_endpoints = set()
+        endpoint_errors = []
+        frames = []
+        for tile in tiles:
+            tile_succeeded = False
+            for endpoint in OVERPASS_ENDPOINTS:
+                if endpoint in unavailable_endpoints:
+                    continue
+                ox.settings.overpass_url = endpoint
+                try:
+                    features = ox.features_from_polygon(tile, tags)
+                except ox._errors.InsufficientResponseError as error:
+                    if str(error).startswith("No matching features."):
+                        tile_succeeded = True
+                        break
+                    unavailable_endpoints.add(endpoint)
+                    message = " ".join(str(error).split())[:600]
+                    endpoint_errors.append(f"{type(error).__name__}: {message}")
+                except Exception as error:
+                    unavailable_endpoints.add(endpoint)
+                    message = " ".join(str(error).split())[:600]
+                    endpoint_errors.append(f"{type(error).__name__}: {message}")
+                else:
+                    if features is not None and not features.empty:
+                        frames.append(features)
+                    tile_succeeded = True
+                    break
+            if not tile_succeeded:
+                detail = "; ".join(endpoint_errors[:3]) or "No Overpass endpoint is available"
+                connection.send(
+                    (
+                        0,
+                        f"{detail}; OpenStreetMap query was incomplete at "
+                        f"tile bounds {tuple(round(value, 5) for value in tile.bounds)}",
+                    )
+                )
+                return
+
+        if not frames:
             connection.send((0, None))
-        else:
-            features.to_file(output_path, driver="GeoJSON")
-            connection.send((len(features), None))
+            return
+        features = gpd.GeoDataFrame(
+            pd.concat(frames, ignore_index=True),
+            geometry="geometry",
+            crs=frames[0].crs,
+        )
+        features.to_file(output_path, driver="GeoJSON")
+        connection.send((len(features), None))
     except Exception as error:
         connection.send((0, f"{type(error).__name__}: {error}"))
     finally:

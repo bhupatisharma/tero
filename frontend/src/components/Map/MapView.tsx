@@ -1,5 +1,13 @@
 import { useEffect, useRef } from "react";
-import { Map as MapLibreMap, Marker, NavigationControl, setWorkerUrl } from "maplibre-gl";
+import {
+  Map as MapLibreMap,
+  Marker,
+  NavigationControl,
+  setWorkerUrl,
+} from "maplibre-gl";
+import type { FeatureCollection, LineString } from "geojson";
+import type { GeoJSONSource } from "maplibre-gl";
+import type { MutableRefObject } from "react";
 import mapWorkerUrl from "maplibre-gl/dist/maplibre-gl-worker.mjs?url";
 import {
   costMapPreviewUrl,
@@ -12,6 +20,8 @@ import type {
   DemMetadata,
   GeographicCoordinates,
   MapState,
+  RouteResult,
+  RouteSelectionMode,
   SupportingLayersResponse,
 } from "../../types/api";
 
@@ -31,14 +41,26 @@ interface MapViewProps {
   costMap: CostMapState | null;
   costVisible: boolean;
   costFactorVisibility: Record<string, boolean>;
+  routeStart: GeographicCoordinates | null;
+  routeDestination: GeographicCoordinates | null;
+  routeSelectionMode: RouteSelectionMode;
+  routeResult: RouteResult | null;
   onMapStateChange: (state: MapState, detail?: string) => void;
   onZoomChange: (zoom: number) => void;
   onCursorChange: (coordinates: GeographicCoordinates | null) => void;
   onLocationSelect: (coordinates: GeographicCoordinates) => void;
+  onRouteStartSelect: (coordinates: GeographicCoordinates) => void;
+  onRouteDestinationSelect: (coordinates: GeographicCoordinates) => void;
 }
 
 function setBaseMapVisibility(map: MapLibreMap, visible: boolean) {
-  const managedLayers = new Set(["dem-raster", "hillshade-raster", "dem-footprint"]);
+  const managedLayers = new Set([
+    "dem-raster",
+    "hillshade-raster",
+    "dem-footprint",
+    "route-line-casing",
+    "route-line",
+  ]);
   for (const layer of map.getStyle()?.layers ?? []) {
     if (!managedLayers.has(layer.id) && !layer.id.startsWith("cost-")) {
       map.setLayoutProperty(layer.id, "visibility", visible ? "visible" : "none");
@@ -75,6 +97,67 @@ function removeCostLayers(map: MapLibreMap) {
   for (const layerId of layerIds) if (map.getLayer(layerId)) map.removeLayer(layerId);
   for (const sourceId of layerIds.map((id) => id.replace("-raster", "-image"))) {
     if (map.getSource(sourceId)) map.removeSource(sourceId);
+  }
+}
+
+function routeGeoJson(route: RouteResult | null): FeatureCollection<LineString> {
+  return {
+    type: "FeatureCollection",
+    features: route
+      ? [{
+        type: "Feature",
+        properties: {},
+        geometry: route.geometry,
+      }]
+      : [],
+  };
+}
+
+function ensureRouteLayers(map: MapLibreMap, route: RouteResult | null) {
+  const source = map.getSource("route-source") as GeoJSONSource | undefined;
+  if (source) {
+    source.setData(routeGeoJson(route));
+  } else {
+    map.addSource("route-source", { type: "geojson", data: routeGeoJson(route) });
+  }
+  if (!map.getLayer("route-line-casing")) {
+    map.addLayer({
+      id: "route-line-casing",
+      type: "line",
+      source: "route-source",
+      layout: { "line-cap": "round", "line-join": "round" },
+      paint: { "line-color": "#fffdf6", "line-width": 9, "line-opacity": 0.95 },
+    });
+  }
+  if (!map.getLayer("route-line")) {
+    map.addLayer({
+      id: "route-line",
+      type: "line",
+      source: "route-source",
+      layout: { "line-cap": "round", "line-join": "round" },
+      paint: { "line-color": "#1769aa", "line-width": 5 },
+    });
+  }
+  map.moveLayer("route-line-casing");
+  map.moveLayer("route-line");
+}
+
+function syncRouteMarker(
+  map: MapLibreMap,
+  markerRef: MutableRefObject<Marker | null>,
+  coordinates: GeographicCoordinates | null,
+  color: string,
+) {
+  if (!coordinates) {
+    markerRef.current?.remove();
+    markerRef.current = null;
+    return;
+  }
+  const position: [number, number] = [coordinates.longitude, coordinates.latitude];
+  if (!markerRef.current) {
+    markerRef.current = new Marker({ color }).setLngLat(position).addTo(map);
+  } else {
+    markerRef.current.setLngLat(position);
   }
 }
 
@@ -270,14 +353,22 @@ export default function MapView({
   costMap,
   costVisible,
   costFactorVisibility,
+  routeStart,
+  routeDestination,
+  routeSelectionMode,
+  routeResult,
   onMapStateChange,
   onZoomChange,
   onCursorChange,
   onLocationSelect,
+  onRouteStartSelect,
+  onRouteDestinationSelect,
 }: MapViewProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const mapRef = useRef<MapLibreMap | null>(null);
   const markerRef = useRef<Marker | null>(null);
+  const startMarkerRef = useRef<Marker | null>(null);
+  const destinationMarkerRef = useRef<Marker | null>(null);
   const baseMapVisibleRef = useRef(baseMapVisible);
   const demRef = useRef(dem);
   const demVisibleRef = useRef(demVisible);
@@ -289,8 +380,19 @@ export default function MapView({
   const costMapRef = useRef(costMap);
   const costVisibleRef = useRef(costVisible);
   const costFactorVisibilityRef = useRef(costFactorVisibility);
+  const routeStartRef = useRef(routeStart);
+  const routeDestinationRef = useRef(routeDestination);
+  const routeResultRef = useRef(routeResult);
+  const routeSelectionModeRef = useRef(routeSelectionMode);
   const styleLoadedRef = useRef(false);
-  const callbacksRef = useRef({ onMapStateChange, onZoomChange, onCursorChange, onLocationSelect });
+  const callbacksRef = useRef({
+    onMapStateChange,
+    onZoomChange,
+    onCursorChange,
+    onLocationSelect,
+    onRouteStartSelect,
+    onRouteDestinationSelect,
+  });
   const generatedCostLayers = Object.entries(costMap?.factors ?? {})
     .filter(([, factor]) => factor.generated)
     .map(([name]) => name)
@@ -301,8 +403,22 @@ export default function MapView({
   );
 
   useEffect(() => {
-    callbacksRef.current = { onMapStateChange, onZoomChange, onCursorChange, onLocationSelect };
-  }, [onMapStateChange, onZoomChange, onCursorChange, onLocationSelect]);
+    callbacksRef.current = {
+      onMapStateChange,
+      onZoomChange,
+      onCursorChange,
+      onLocationSelect,
+      onRouteStartSelect,
+      onRouteDestinationSelect,
+    };
+  }, [
+    onMapStateChange,
+    onZoomChange,
+    onCursorChange,
+    onLocationSelect,
+    onRouteStartSelect,
+    onRouteDestinationSelect,
+  ]);
 
   useEffect(() => {
     demRef.current = dem;
@@ -315,6 +431,10 @@ export default function MapView({
     costMapRef.current = costMap;
     costVisibleRef.current = costVisible;
     costFactorVisibilityRef.current = costFactorVisibility;
+    routeStartRef.current = routeStart;
+    routeDestinationRef.current = routeDestination;
+    routeResultRef.current = routeResult;
+    routeSelectionModeRef.current = routeSelectionMode;
   }, [
     dem,
     demVisible,
@@ -326,6 +446,10 @@ export default function MapView({
     costMap,
     costVisible,
     costFactorVisibility,
+    routeStart,
+    routeDestination,
+    routeResult,
+    routeSelectionMode,
   ]);
 
   useEffect(() => {
@@ -367,6 +491,9 @@ export default function MapView({
       addDemLayers(map, demRef.current);
       addSupportingLayers(map, demRef.current, supportingLayersRef.current, supportingVisibilityRef.current, supportingOpacityRef.current);
       addCostLayers(map, demRef.current, costMapRef.current, costVisibleRef.current, costFactorVisibilityRef.current);
+      ensureRouteLayers(map, routeResultRef.current);
+      syncRouteMarker(map, startMarkerRef, routeStartRef.current, "#24734f");
+      syncRouteMarker(map, destinationMarkerRef, routeDestinationRef.current, "#d85d3e");
       applyDemVisibility(map, demVisibleRef.current, hillshadeVisibleRef.current, hillshadeOpacityRef.current);
       callbacksRef.current.onMapStateChange("ready");
       callbacksRef.current.onZoomChange(map.getZoom());
@@ -394,10 +521,16 @@ export default function MapView({
     map.on("click", (event) => {
       const coordinates = { longitude: event.lngLat.lng, latitude: event.lngLat.lat };
       callbacksRef.current.onLocationSelect(coordinates);
-      markerRef.current?.remove();
-      markerRef.current = new Marker({ color: "#d85d3e" })
-        .setLngLat([coordinates.longitude, coordinates.latitude])
-        .addTo(map);
+      if (routeSelectionModeRef.current === "start") {
+        callbacksRef.current.onRouteStartSelect(coordinates);
+      } else if (routeSelectionModeRef.current === "destination") {
+        callbacksRef.current.onRouteDestinationSelect(coordinates);
+      } else {
+        markerRef.current?.remove();
+        markerRef.current = new Marker({ color: "#d85d3e" })
+          .setLngLat([coordinates.longitude, coordinates.latitude])
+          .addTo(map);
+      }
     });
     map.on("zoomend", () => callbacksRef.current.onZoomChange(map.getZoom()));
 
@@ -408,6 +541,10 @@ export default function MapView({
       resizeObserver.disconnect();
       markerRef.current?.remove();
       markerRef.current = null;
+      startMarkerRef.current?.remove();
+      startMarkerRef.current = null;
+      destinationMarkerRef.current?.remove();
+      destinationMarkerRef.current = null;
       map.remove();
       mapRef.current = null;
       styleLoadedRef.current = false;
@@ -437,6 +574,7 @@ export default function MapView({
     const map = mapRef.current;
     if (!map || !styleLoadedRef.current) return;
     addCostLayers(map, dem, costMap, costVisible, costFactorVisibility);
+    ensureRouteLayers(map, routeResultRef.current);
   }, [
     dem,
     costMap?.dem_id,
@@ -446,6 +584,14 @@ export default function MapView({
     costVisible,
     costFactorVisibility,
   ]);
+
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !styleLoadedRef.current) return;
+    syncRouteMarker(map, startMarkerRef, routeStart, "#24734f");
+    syncRouteMarker(map, destinationMarkerRef, routeDestination, "#d85d3e");
+    ensureRouteLayers(map, routeResult);
+  }, [routeStart, routeDestination, routeResult]);
 
   useEffect(() => {
     const map = mapRef.current;
@@ -468,6 +614,11 @@ export default function MapView({
           <strong>{costVisible ? "Combined traversal cost" : "Factor traversal cost"}</strong>
           <div className="cost-legend-gradient" />
           <div><span>Low</span><span>High</span></div>
+        </div>
+      )}
+      {routeSelectionMode && (
+        <div className="route-map-instruction" aria-live="polite">
+          Click the map to select the {routeSelectionMode === "start" ? "start point" : "destination"}.
         </div>
       )}
     </div>

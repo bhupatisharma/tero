@@ -1,3 +1,5 @@
+from typing import Literal
+
 from pydantic import BaseModel, ConfigDict, Field
 
 
@@ -120,3 +122,27 @@ class CostMapInspection(BaseModel):
     inside_dem: bool
     combined_cost: float | None = None
     factors: dict[str, float | None]
+
+
+class GeographicPoint(BaseModel):
+    longitude: float = Field(ge=-180, le=180, allow_inf_nan=False, strict=True)
+    latitude: float = Field(ge=-90, le=90, allow_inf_nan=False, strict=True)
+
+
+class RouteRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    start: GeographicPoint
+    destination: GeographicPoint
+
+
+class RouteLineGeometry(BaseModel):
+    type: Literal["LineString"] = "LineString"
+    coordinates: list[tuple[float, float]]
+
+
+class RouteResponse(BaseModel):
+    geometry: RouteLineGeometry
+    distance_m: float
+    accumulated_cost: float
+    calculation_status: Literal["success"] = "success"

@@ -4,6 +4,8 @@ import type {
   CostMapState,
   DemMetadata,
   HealthResponse,
+  GeographicCoordinates,
+  RouteResult,
   SupportingLayerStatus,
   SupportingLayersResponse,
 } from "../types/api";
@@ -125,6 +127,23 @@ export function uploadDem(
   });
 }
 
+export async function fetchDem(demId: string): Promise<DemMetadata> {
+  if (apiConfigurationError) throw new Error(apiConfigurationError);
+  const response = await fetch(`${API_BASE_URL}/api/dem/${encodeURIComponent(demId)}`, {
+    headers: { Accept: "application/json" },
+  });
+  if (!response.ok) {
+    const body: unknown = await response.json().catch(() => null);
+    const detail = typeof body === "object" && body !== null && "detail" in body
+      ? String((body as { detail: unknown }).detail)
+      : `Could not restore saved DEM (HTTP ${response.status}).`;
+    throw new Error(detail);
+  }
+  const body: unknown = await response.json();
+  if (!isDemMetadata(body)) throw new Error("Backend returned incomplete DEM metadata.");
+  return body;
+}
+
 export async function deleteDem(demId: string): Promise<void> {
   if (apiConfigurationError) throw new Error(apiConfigurationError);
   const response = await fetch(`${API_BASE_URL}/api/dem/${encodeURIComponent(demId)}`, {
@@ -242,6 +261,57 @@ export async function fetchCostMapInspection(
     throw new Error("Backend returned invalid cost-map inspection values.");
   }
   return body as CostMapInspection;
+}
+
+export async function calculateRoute(
+  demId: string,
+  start: GeographicCoordinates,
+  destination: GeographicCoordinates,
+): Promise<RouteResult> {
+  if (apiConfigurationError) throw new Error(apiConfigurationError);
+  const response = await fetch(`${API_BASE_URL}/api/dem/${encodeURIComponent(demId)}/route`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Accept: "application/json" },
+    body: JSON.stringify({ start, destination }),
+  });
+  if (!response.ok) {
+    let detail = `Route calculation failed (HTTP ${response.status}).`;
+    try {
+      const body: unknown = await response.json();
+      if (typeof body === "object" && body !== null && "detail" in body) {
+        const value = (body as { detail: unknown }).detail;
+        if (typeof value === "string") detail = value;
+      }
+    } catch {
+      // Keep the HTTP status message when the backend response is not JSON.
+    }
+    throw new Error(detail);
+  }
+  const body: unknown = await response.json();
+  if (
+    typeof body !== "object" ||
+    body === null ||
+    typeof (body as Partial<RouteResult>).distance_m !== "number" ||
+    !Number.isFinite((body as Partial<RouteResult>).distance_m) ||
+    (body as Partial<RouteResult>).distance_m! < 0 ||
+    typeof (body as Partial<RouteResult>).accumulated_cost !== "number" ||
+    !Number.isFinite((body as Partial<RouteResult>).accumulated_cost) ||
+    (body as Partial<RouteResult>).accumulated_cost! < 0 ||
+    (body as Partial<RouteResult>).calculation_status !== "success" ||
+    typeof (body as Partial<RouteResult>).geometry !== "object" ||
+    (body as RouteResult).geometry?.type !== "LineString" ||
+    !Array.isArray((body as RouteResult).geometry.coordinates) ||
+    (body as RouteResult).geometry.coordinates.length < 2 ||
+    !(body as RouteResult).geometry.coordinates.every(
+      (coordinate) =>
+        Array.isArray(coordinate) &&
+        coordinate.length === 2 &&
+        coordinate.every((value) => typeof value === "number" && Number.isFinite(value)),
+    )
+  ) {
+    throw new Error("Backend returned an invalid route response.");
+  }
+  return body as RouteResult;
 }
 
 export function costMapPreviewUrl(demId: string, layer: string, version?: string | null): string {

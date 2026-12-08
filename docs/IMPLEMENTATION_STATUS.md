@@ -30,12 +30,36 @@
 - Cached factor rasters and aligned raster inputs separately from the combined raster. Weight-only updates reuse factor layers and recompute only the combined cost. Class-cost changes reuse aligned WorldCover instead of refetching source data.
 - Added dynamic factor availability/source details, enable controls, weight sliders and numeric fields, per-class WorldCover preferences, reset-to-defaults, active-factor summary, and Generate/Update action.
 - Added combined and individual factor visibility controls, low-to-high cost gradient/legend, bounded raster preview overlays, and click-to-inspect factor and combined values.
-- Added cost-map status, generation, preview and inspection APIs and updated README/architecture documentation. No Phase 5 routing or later-phase functionality was started.
+- Added cost-map status, generation, preview and inspection APIs and updated README/architecture documentation.
+
+## Phase 5 Completed
+
+- Added independent map selection modes for start and destination, distinct markers, coordinate readouts, marker move/clear controls, and visible map instructions.
+- Added `POST /api/dem/{dem_id}/route`, which requires a current valid Phase 4 combined cost raster and waits on the same per-DEM lock used for cost-map updates. It verifies raster/DEM grid alignment and reads the combined raster itself, so successful Phase 4 weight changes affect subsequent routes.
+- Implemented CRS/geotransform-aware coordinate-to-cell conversion and validation. Outside-coverage, NoData, and invalid-cost cells are rejected without snapping; both selected cells must be traversable.
+- Implemented optimal eight-neighbour A* with indexed priority queue, G/F scores, parent reconstruction, diagonal corner blocking, edge cost `distance × average(cell costs)`, and an admissible heuristic based on the raster's minimum valid cost. The main search is JIT-compiled with Numba for practical performance on full-resolution rasters; a zero heuristic remains the safe fallback when valid costs can reach zero.
+- Uses projected CRS axis-unit conversions or ellipsoidal geodesic cell-to-cell distances, returning a WGS84 GeoJSON line, distance in metres, accumulated cost, and calculation status.
+- Added route rendering, distance/cost readouts, clear/recalculate actions, stale-preference gating, and visible feedback for invalid points, unavailable cost maps, and no-path cases.
+- Added focused synthetic raster tests covering uniform grids, cost-vs-distance tradeoffs, inaccessible and NoData cells, diagonal movement/corner blocking, invalid points, unreachable routes, geographic conversion, raster updates, and the route API.
+- Updated README and architecture guidance. No Phase 6–9 features were added.
+
+## Supporting Data Fetch Improvements
+
+- Sentinel-2 retrieval now evaluates up to 100 recent candidates and selects the best-overlapping, lowest-cloud scene per intersecting MGRS tile. B04/B08/SCL are warped only into each selected scene's DEM-grid window, and the on-disk NDVI stack is combined in fixed-size windows.
+- OSM queries split the WGS84 footprint into bounded 0.5-degree tiles, fail over across configurable public Overpass endpoints, and fail the layer rather than publish incomplete coverage. Valid empty tiles remain distinct from provider errors.
+- WorldCover's remote GDAL reads now have bounded HTTP timeouts/retries. Layer jobs left in `fetching` or `processing` for more than 30 minutes are surfaced as interrupted so they can be retried instead of remaining stuck indefinitely.
+- The frontend persists the active DEM ID and restores its metadata after reload, provided the backend still has the DEM.
+- Added provider tests for clearest-per-tile selection, partial scene windows, OSM endpoint failover and valid empty tiles. The earlier supporting-provider/routing set passed 30 tests; the latest focused stale-recovery/API run passed 18 tests.
+- The default DEM storage path is now anchored to the backend package, so launching Uvicorn from the repository root or `backend/` resolves the same data directory. This fixed the shared app's DEM lookup returning 404.
+- Live refresh of the shared `N34E075.tif` confirmed that the supplied Kumi and private.coffee endpoints returned HTTP 200 with an Overpass database socket error, while overpass-api.de timed out. Roads, rivers, and water bodies remain unavailable; no partial layer files were published. Public STAC/Overpass availability remains external and is not guaranteed at every location or time.
+- Recovered the interrupted WorldCover job for the shared `N34E075.tif`; the land-cover raster is now available from the API and the map UI reports `AVAILABLE`.
+- Live NDVI validation found 100 STAC candidates across four MGRS tiles. A one-scene-per-tile prototype took 6m12s and produced clear pixels for 8.6% of the DEM, versus 20.2% in the cached 12-scene raster. A two-scene concurrent experiment did not finish within 7m39s and emitted an intermittent Rasterio georeferencing warning, so concurrency was removed; the final coverage-aware selection still needs a fresh live benchmark. Microsoft COG delivery remains a limitation.
 
 ## Tests and Platform Coverage
 
-- Backend: 29 pytest tests passed on Linux with Python 3.14, including synthetic DEM-only, partial/misaligned WorldCover, NoData, missing-source, vector-factor, weight-update, factor-disable, inspection and validation cases. The project environment specifies Python 3.12; Python 3.12 and Windows were not manually tested here.
+- Backend: 48 pytest tests passed on Linux with Python 3.14, including the complete suite after the supporting-data retrieval updates. The project environment specifies Python 3.12; Python 3.12 and Windows were not manually tested here.
 - Frontend: 13 Vitest tests passed, TypeScript compilation passed, and the Vite production build completed with Node.js 22. The build reports a large JavaScript chunk warning (about 1.35 MB uncompressed).
+- Phase 5 routing: 16 focused pytest tests passed on Linux with the available Python environment, including a real Phase 4 weight/class-cost regeneration that changes the chosen path. Frontend validation for this phase could not run in the current shell because `npm`/Node.js is unavailable and VS Code test discovery did not expose the Vitest tests.
 - Live smoke test: a synthetic 64 × 64 projected DEM uploaded successfully; cost-map generation and weight-only updates returned HTTP 200; disabling land cover removed it from the active factors; the combined preview returned PNG and point inspection returned a valid cost. ESA WorldCover and Sentinel-2 data became available during the run. OpenStreetMap water, road and river queries timed out; these unavailable sources did not prevent cost generation.
 
 ## Known Limitations
@@ -54,4 +78,5 @@
 ## Remaining Work
 
 - Run the Python 3.12 environment and Windows CI checks in their target environments.
+- Run the Phase 5 frontend Vitest, TypeScript check, and production build in a Node.js-enabled environment.
 - Consider tiled raster delivery and persistent upload lifecycle controls before supporting large multi-user deployments.

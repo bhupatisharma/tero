@@ -6,6 +6,7 @@ const MAX_UPLOAD_BYTES = 512 * 1024 * 1024;
 interface DemUploadPanelProps {
   dem: DemMetadata | null;
   isUploading: boolean;
+  isRestoring: boolean;
   progress: number;
   uploadError: string;
   removeError: string;
@@ -33,6 +34,7 @@ function formatBounds(bounds: DemMetadata["geographic_bounds"]): string {
 export default function DemUploadPanel({
   dem,
   isUploading,
+  isRestoring,
   progress,
   uploadError,
   removeError,
@@ -72,7 +74,11 @@ export default function DemUploadPanel({
         {dem && <span className={`dem-state dem-state--${dem.processing_status}`}>{dem.processing_status}</span>}
       </div>
 
-      {!isUploading && (
+      {isRestoring && (
+        <p className="dem-warning" role="status">Restoring the previously uploaded DEM…</p>
+      )}
+
+      {!isUploading && !isRestoring && (
         <label
           className={`dem-dropzone${dragging ? " dem-dropzone--active" : ""}`}
           onDragOver={(event) => { event.preventDefault(); setDragging(true); }}

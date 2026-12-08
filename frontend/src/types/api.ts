@@ -104,6 +104,18 @@ export interface CostMapPreferences {
   landcover_class_costs: Record<string, number>;
 }
 
+export type RouteSelectionMode = "start" | "destination" | null;
+
+export interface RouteResult {
+  geometry: {
+    type: "LineString";
+    coordinates: [number, number][];
+  };
+  distance_m: number;
+  accumulated_cost: number;
+  calculation_status: "success";
+}
+
 export interface CostMapInspection {
   longitude: number;
   latitude: number;
