@@ -8,12 +8,16 @@ from pathlib import Path
 
 import numpy as np
 import rasterio
+from rasterio.features import rasterize
 from pyproj import CRS, Transformer
 from pyproj.exceptions import ProjError
 from rasterio.windows import Window
+from shapely.geometry import shape
+from shapely.ops import transform
 
 from app.models import GeographicPoint, RouteLineGeometry, RouteResponse
 from app.services.cost_map import CostMapProcessingError, _lock_for_dem, get_cost_map_state
+from app.services.constraints import ConstraintProcessingError, load_constraints
 from app.services.routing_acceleration import astar as accelerated_astar
 
 ROUTE_BLOCK_SIZE = 128
@@ -34,9 +38,16 @@ class NoRouteError(RouteCalculationError):
 
 
 class _CostRaster:
-    def __init__(self, dataset: rasterio.DatasetReader) -> None:
+    def __init__(
+        self,
+        dataset: rasterio.DatasetReader,
+        hard_constraints: dict[str, np.ndarray] | None = None,
+        soft_penalty: np.ndarray | None = None,
+    ) -> None:
         self.dataset = dataset
         self.blocks: OrderedDict[tuple[int, int], np.ma.MaskedArray] = OrderedDict()
+        self.hard_constraints = hard_constraints or {}
+        self.soft_penalty = soft_penalty
 
     def minimum_valid_cost(self) -> float | None:
         minimum = math.inf
@@ -54,6 +65,8 @@ class _CostRaster:
         return minimum if math.isfinite(minimum) else None
 
     def cost(self, row: int, column: int) -> float | None:
+        if any(mask[row, column] for mask in self.hard_constraints.values()):
+            return None
         block_row, block_column = row // ROUTE_BLOCK_SIZE, column // ROUTE_BLOCK_SIZE
         key = (block_row, block_column)
         values = self.blocks.get(key)
@@ -79,6 +92,8 @@ class _CostRaster:
         cost = float(value)
         if not math.isfinite(cost) or not 0 <= cost <= 1:
             return None
+        if self.soft_penalty is not None:
+            cost += float(self.soft_penalty[row, column])
         return cost
 
 
@@ -107,6 +122,11 @@ def _point_cell(
         raise RouteCalculationError(
             f"The {label} point is outside the cost raster coverage. Select another location."
         )
+    for name, mask in cost_raster.hard_constraints.items():
+        if bool(mask[row, column]):
+            raise RouteCalculationError(
+                f"The {label} point falls inside enabled hard constraint '{name}'. Select another location."
+            )
     if cost_raster.cost(row, column) is None:
         raise RouteCalculationError(
             f"The {label} point is in a NoData or inaccessible cell. Select another location."
@@ -171,6 +191,8 @@ def _route_distance_function(
 
 def _accelerated_costs(
     dataset: rasterio.DatasetReader,
+    hard_constraints: dict[str, np.ndarray] | None = None,
+    soft_penalty: np.ndarray | None = None,
 ) -> tuple[np.ndarray, float]:
     raster = dataset.read(1, masked=True)
     costs = np.ascontiguousarray(raster.data)
@@ -179,6 +201,14 @@ def _accelerated_costs(
     valid &= costs <= 1
     if np.ma.is_masked(raster):
         valid &= ~np.ma.getmaskarray(raster)
+    if hard_constraints:
+        hard_mask = np.zeros(costs.shape, dtype=bool)
+        for mask in hard_constraints.values():
+            hard_mask |= mask
+        valid &= ~hard_mask
+    if soft_penalty is not None:
+        costs = costs.astype(np.float64)
+        costs[valid] += soft_penalty[valid]
     if not np.any(valid):
         raise RouteCalculationError("The combined cost raster contains no traversable cells.")
     minimum_cost = float(np.min(costs, where=valid, initial=np.inf))
@@ -294,6 +324,49 @@ def _reconstruct_accelerated_path(
         path.append(current_id)
     path.reverse()
     return [(node // width, node % width) for node in path]
+
+
+def _constraint_rasters(
+    dataset: rasterio.DatasetReader,
+    dem_directory: Path,
+) -> tuple[dict[str, np.ndarray], np.ndarray]:
+    hard_constraints: dict[str, np.ndarray] = {}
+    soft_penalty = np.zeros((dataset.height, dataset.width), dtype=np.float64)
+    try:
+        constraints = load_constraints(dem_directory)
+    except ConstraintProcessingError:
+        constraints = []
+
+    raster_crs = CRS.from_user_input(dataset.crs)
+    transformer = Transformer.from_crs(CRS.from_epsg(4326), raster_crs, always_xy=True)
+    for constraint in constraints:
+        if not constraint.enabled:
+            continue
+        geometry = shape(constraint.geometry)
+        try:
+            transformed = transform(transformer.transform, geometry)
+        except (ProjError, ValueError) as error:
+            raise RouteCalculationError(
+                f"Constraint '{constraint.name}' could not be transformed to the raster CRS."
+            ) from error
+        if transformed.is_empty:
+            continue
+        mask = rasterize(
+            [(transformed.__geo_interface__, 1)],
+            out_shape=(dataset.height, dataset.width),
+            transform=dataset.transform,
+            fill=0,
+            dtype="uint8",
+            all_touched=True,
+        ).astype(bool)
+        if constraint.constraint_type == "hard":
+            hard_constraints[constraint.name] = mask
+        else:
+            soft_penalty = np.maximum(
+                soft_penalty,
+                np.where(mask, constraint.penalty, 0),
+            )
+    return hard_constraints, soft_penalty
 
 
 def _astar(
@@ -424,7 +497,8 @@ def _calculate_route_unlocked(
                     raise RouteCalculationError(
                         "The combined cost raster does not match the uploaded DEM grid."
                     )
-            grid = _CostRaster(dataset)
+            hard_constraints, soft_penalty = _constraint_rasters(dataset, dem_directory)
+            grid = _CostRaster(dataset, hard_constraints, soft_penalty)
             start = _point_cell(start_point, dataset, grid, "start")
             destination = _point_cell(destination_point, dataset, grid, "destination")
             distance_between, geographic_coordinates = _route_distance_function(dataset, crs)
@@ -444,7 +518,11 @@ def _calculate_route_unlocked(
                 )
             else:
                 step_distances, step_distances_by_row = accelerated_steps
-                costs, minimum_cost = _accelerated_costs(dataset)
+                costs, minimum_cost = _accelerated_costs(
+                    dataset,
+                    hard_constraints,
+                    soft_penalty,
+                )
                 heuristic = _accelerated_heuristic(
                     dataset, crs, destination, minimum_cost
                 )

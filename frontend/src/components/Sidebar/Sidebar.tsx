@@ -2,6 +2,7 @@ import LayerManager from "../LayerManager/LayerManager";
 import CostConfigurationPanel from "./CostConfigurationPanel";
 import DemUploadPanel from "./DemUploadPanel";
 import RoutingPanel from "./RoutingPanel";
+import ConstraintPanel from "./ConstraintPanel";
 import StatusPanel from "../StatusPanel/StatusPanel";
 import type {
   BackendHealth,
@@ -9,6 +10,7 @@ import type {
   CostMapPreferences,
   CostMapState,
   DemMetadata,
+  GeographicConstraint,
   GeographicCoordinates,
   MapState,
   RouteResult,
@@ -70,6 +72,31 @@ interface SidebarProps {
   onRouteDestinationClear: () => void;
   onCalculateRoute: () => void;
   onClearRoute: () => void;
+  constraints: GeographicConstraint[];
+  selectedConstraintId: string | null;
+  constraintDrawMode: "polygon" | "circle" | null;
+  draftPolygon: GeographicCoordinates[];
+  circleCenter: GeographicCoordinates | null;
+  circleRadius: number;
+  constraintStatus: string;
+  constraintError: string;
+  onConstraintSelect: (id: string | null) => void;
+  onConstraintDrawModeChange: (mode: "polygon" | "circle" | null) => void;
+  onCircleCenterChange: (center: GeographicCoordinates | null) => void;
+  onCircleRadiusChange: (radius: number) => void;
+  onCreatePolygonConstraint: (name: string, type: "hard" | "soft", penalty: number) => void;
+  onCreateCircleConstraint: (name: string, type: "hard" | "soft", penalty: number) => void;
+  onUpdateConstraint: (id: string, payload: {
+    name?: string;
+    constraint_type?: "hard" | "soft";
+    enabled?: boolean;
+    penalty?: number;
+    radius_m?: number;
+    center?: GeographicCoordinates | null;
+  }) => void;
+  onDeleteConstraint: (id: string) => void;
+  onImportConstraints: (file: File, type: "hard" | "soft", penalty: number) => void;
+  onRedrawPolygon: (id: string) => void;
   isOpen: boolean;
 }
 
@@ -151,6 +178,27 @@ export default function Sidebar(props: SidebarProps) {
         onPreferencesChange={props.onCostPreferencesChange}
         onGenerate={props.onGenerateCostMap}
       />
+      <ConstraintPanel
+        demId={props.dem?.dem_id ?? null}
+        constraints={props.constraints}
+        selectedId={props.selectedConstraintId}
+        drawMode={props.constraintDrawMode}
+        draftPolygon={props.draftPolygon}
+        circleCenter={props.circleCenter}
+        circleRadius={props.circleRadius}
+        onSelect={props.onConstraintSelect}
+        onDrawModeChange={props.onConstraintDrawModeChange}
+        onCircleCenterChange={props.onCircleCenterChange}
+        onCircleRadiusChange={props.onCircleRadiusChange}
+        onCreatePolygon={props.onCreatePolygonConstraint}
+        onCreateCircle={props.onCreateCircleConstraint}
+        onUpdate={props.onUpdateConstraint}
+        onDelete={props.onDeleteConstraint}
+        onImport={props.onImportConstraints}
+        onRedrawPolygon={props.onRedrawPolygon}
+        error={props.constraintError}
+        status={props.constraintStatus}
+      />
       <RoutingPanel
         demId={props.dem?.dem_id ?? null}
         costMapGenerated={Boolean(props.costMap?.generated)}
@@ -172,7 +220,7 @@ export default function Sidebar(props: SidebarProps) {
       <StatusPanel backend={props.backend} mapState={props.mapState} mapDetail={props.mapDetail} />
       <div className="sidebar-footer">
         <span className="footer-rule" />
-        <span>TERO / COST ANALYSIS / ROUTING / PHASE 05</span>
+        <span>TERO / COST ANALYSIS / ROUTING / CONSTRAINTS / PHASE 06</span>
       </div>
     </aside>
   );

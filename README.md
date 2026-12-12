@@ -131,6 +131,14 @@ Routing uses `POST /api/dem/{dem_id}/route` and the current Phase 4 `combined.ti
 
 Costs are soft normalized values from 0 to 1; cells with NoData or values outside that range are impassable. The route distance follows raster cell centres, so the displayed line can end within the selected start/destination cells rather than exactly at the clicked pixel location. A* uses the raster's minimum valid cost times direct geographic distance as its admissible heuristic; when that minimum is zero, it safely falls back to a zero heuristic. The grid search is JIT-compiled with Numba to keep large rasters practical without sacrificing optimality.
 
+## Phase 6: Geographical constraints
+
+Open **Geographical constraints** in the sidebar to draw polygon or circular areas on the existing map. Polygon areas are finished after at least three map clicks; circular areas use a selected centre and editable radius. Each constraint has a name, hard or soft type, enable toggle, penalty for soft areas, edit/delete controls and map selection highlighting.
+
+Polygon constraints can be redrawn to move or resize them. Circular constraints can be moved by editing their longitude and latitude and resized by editing their radius. GeoJSON files can be imported as `Polygon`, `MultiPolygon`, `Feature`, or `FeatureCollection`; other geometry types and invalid or self-intersecting polygons are rejected. GeoJSON can be WGS84 or include a supported CRS name that is transformed to WGS84 before storage.
+
+Routing reads enabled constraints from the DEM-specific constraint layer. Hard areas are rasterized as inaccessible temporary cells, while soft areas add their configured normalized penalty to intersecting routing cells. The original Phase 4 `combined.tif` is never rewritten. Start and destination points inside an enabled hard constraint are rejected with the constraint name. Creating, editing, disabling, enabling or deleting a constraint clears the displayed route until it is recalculated.
+
 ## Checks
 
 Frontend, from `frontend/`:
@@ -152,4 +160,4 @@ GitHub Actions runs frontend and backend checks on Ubuntu and Windows. Windows i
 
 ## Scope
 
-Phases 1–5 provide the map workspace, DEM ingestion and previews, optional geographical data, a dynamic weighted cost surface, and single-route A* planning. Geographical restrictions, alternative routes, multi-band DEM interpretation, detailed route statistics, and 3D terrain rendering remain out of scope. See [docs/IMPLEMENTATION_STATUS.md](docs/IMPLEMENTATION_STATUS.md) for completed work and limitations.
+Phases 1–6 provide the map workspace, DEM ingestion and previews, optional geographical data, a dynamic weighted cost surface, geographical constraints, and single-route A* planning. Alternative routes, multi-band DEM interpretation, detailed route statistics, and 3D terrain rendering remain out of scope. See [docs/IMPLEMENTATION_STATUS.md](docs/IMPLEMENTATION_STATUS.md) for completed work and limitations.

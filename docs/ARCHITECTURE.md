@@ -74,6 +74,14 @@ The routing panel selects independent start and destination coordinates on the e
 
 The response contains a WGS84 GeoJSON `LineString`, distance in metres, accumulated distance-weighted cost, and calculation status. MapLibre displays the route with distinct start/destination markers. The sidebar reports route metrics and explains missing cost maps, invalid points, and unreachable destinations. Cost-map generation and route calculation share the per-DEM lock, so routing waits for an active update and then uses the latest valid combined raster.
 
+### Phase 6 Geographical Constraints
+
+Each uploaded DEM owns a `constraints.json` file containing named WGS84 Polygon or MultiPolygon constraints. Circular constraints are stored as a centre/radius plus a polygon approximation. The frontend supports polygon/circle drawing, import, selection, editing, toggling and deletion; the backend validates GeoJSON geometry and optional CRS metadata and transforms imported geometry to WGS84.
+
+Before A* calculation, enabled constraints are transformed from WGS84 into the combined raster CRS and rasterized with the DEM affine transform. Hard constraints produce separate inaccessible masks; soft constraints produce a maximum-penalty overlay whose values are added to the original cell costs only in memory. The combined cost raster and uploaded DEM remain unchanged. Rasterized soft penalties are also included in the accelerated and fallback A* cost arrays. Start/destination validation checks hard masks first and reports the conflicting constraint name.
+
+Constraint mutations invalidate the displayed frontend route state, and subsequent route requests always reload the constraint file and rebuild temporary routing masks.
+
 ## Map Integration
 
 MapLibre GL JS renders a configurable style URL in the main workspace. The style supplies map sources and attribution; MapLibre supplies navigation controls, mouse/touch interaction, and map events. Clicks place a coordinate marker and update the sidebar readout; when a route selection mode is active, the click also sets or moves the corresponding start or destination marker. Route geometry is added as a GeoJSON source and line layer. A `ResizeObserver` calls `map.resize()` when the map container changes dimensions.

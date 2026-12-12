@@ -43,6 +43,15 @@
 - Added focused synthetic raster tests covering uniform grids, cost-vs-distance tradeoffs, inaccessible and NoData cells, diagonal movement/corner blocking, invalid points, unreachable routes, geographic conversion, raster updates, and the route API.
 - Updated README and architecture guidance. No Phase 6–9 features were added.
 
+## Phase 6 Completed
+
+- Added per-DEM constraint storage and CRUD/import APIs using WGS84 GeoJSON geometry with CRS transformation support.
+- Added sidebar polygon/circle creation, name/type/penalty editing, enable toggles, deletion, GeoJSON import and constraint selection.
+- Added map polygon/circle visualization with hard, soft, selected and disabled styles plus a constraint legend.
+- Integrated enabled hard and soft constraints into A* routing as a temporary raster-cost modification; the original combined cost GeoTIFF remains unchanged.
+- Added hard-point validation and stale-route clearing after constraint mutations.
+- Added synthetic constraint import/geometry and hard/soft routing tests.
+
 ## Supporting Data Fetch Improvements
 
 - Sentinel-2 retrieval now evaluates up to 100 recent candidates and selects the best-overlapping, lowest-cloud scene per intersecting MGRS tile. B04/B08/SCL are warped only into each selected scene's DEM-grid window, and the on-disk NDVI stack is combined in fixed-size windows.
@@ -57,7 +66,8 @@
 
 ## Tests and Platform Coverage
 
-- Backend: 48 pytest tests passed on Linux with Python 3.14, including the complete suite after the supporting-data retrieval updates. The project environment specifies Python 3.12; Python 3.12 and Windows were not manually tested here.
+- Backend: 55 pytest tests passed on Linux with Python 3.14, including Phase 6 constraint import, hard/soft routing and original-raster preservation coverage.
+- The project environment specifies Python 3.12; Python 3.12 and Windows were not manually tested here.
 - Frontend: 13 Vitest tests passed, TypeScript compilation passed, and the Vite production build completed with Node.js 22. The build reports a large JavaScript chunk warning (about 1.35 MB uncompressed).
 - Phase 5 routing: 16 focused pytest tests passed on Linux with the available Python environment, including a real Phase 4 weight/class-cost regeneration that changes the chosen path. Frontend validation for this phase could not run in the current shell because `npm`/Node.js is unavailable and VS Code test discovery did not expose the Vitest tests.
 - Live smoke test: a synthetic 64 × 64 projected DEM uploaded successfully; cost-map generation and weight-only updates returned HTTP 200; disabling land cover removed it from the active factors; the combined preview returned PNG and point inspection returned a valid cost. ESA WorldCover and Sentinel-2 data became available during the run. OpenStreetMap water, road and river queries timed out; these unavailable sources did not prevent cost generation.
@@ -77,6 +87,7 @@
 
 ## Remaining Work
 
+- Run frontend constraint Vitest and TypeScript/build checks when Node.js/npm are available.
 - Run the Python 3.12 environment and Windows CI checks in their target environments.
 - Run the Phase 5 frontend Vitest, TypeScript check, and production build in a Node.js-enabled environment.
 - Consider tiled raster delivery and persistent upload lifecycle controls before supporting large multi-user deployments.

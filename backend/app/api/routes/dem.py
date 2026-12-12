@@ -12,6 +12,10 @@ from app.models import (
     CostMapRequest,
     CostMapState,
     DemMetadata,
+    GeographicConstraint,
+    GeographicConstraintCreate,
+    GeographicConstraintImport,
+    GeographicConstraintUpdate,
     RouteRequest,
     RouteResponse,
     SupportingLayerStatus,
@@ -24,6 +28,14 @@ from app.services.cost_map import (
     inspect_cost_map,
 )
 from app.services.dem_processing import DemProcessingError, load_metadata, process_dem
+from app.services.constraints import (
+    ConstraintProcessingError,
+    create_constraint,
+    delete_constraint,
+    import_geojson,
+    load_constraints,
+    update_constraint,
+)
 from app.services.layer_cache import LAYER_FILES, fetched_directory, initialize_status, load_status
 from app.services.layer_orchestration import fetch_one_layer, start_layer_fetches
 from app.services.routing import RouteCalculationError, calculate_route
@@ -214,6 +226,64 @@ def inspect_dem_cost_map(
     try:
         return inspect_cost_map(directory, dem_id, longitude, latitude)
     except CostMapProcessingError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+
+
+@router.get("/{dem_id}/constraints", response_model=list[GeographicConstraint])
+def get_dem_constraints(request: Request, dem_id: str) -> list[GeographicConstraint]:
+    directory = _dem_directory(request, dem_id)
+    try:
+        return load_constraints(directory)
+    except ConstraintProcessingError as error:
+        raise HTTPException(status_code=500, detail=str(error)) from error
+
+
+@router.post("/{dem_id}/constraints", response_model=GeographicConstraint, status_code=201)
+def create_dem_constraint(
+    request: Request,
+    dem_id: str,
+    constraint: GeographicConstraintCreate,
+) -> GeographicConstraint:
+    directory = _dem_directory(request, dem_id)
+    try:
+        return create_constraint(directory, constraint)
+    except ConstraintProcessingError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+
+
+@router.put("/{dem_id}/constraints/{constraint_id}", response_model=GeographicConstraint)
+def update_dem_constraint(
+    request: Request,
+    dem_id: str,
+    constraint_id: str,
+    constraint: GeographicConstraintUpdate,
+) -> GeographicConstraint:
+    directory = _dem_directory(request, dem_id)
+    try:
+        return update_constraint(directory, constraint_id, constraint)
+    except ConstraintProcessingError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+
+
+@router.post("/{dem_id}/constraints/import", response_model=list[GeographicConstraint])
+def import_dem_constraints(
+    request: Request,
+    dem_id: str,
+    payload: GeographicConstraintImport,
+) -> list[GeographicConstraint]:
+    directory = _dem_directory(request, dem_id)
+    try:
+        return import_geojson(directory, payload)
+    except ConstraintProcessingError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+
+
+@router.delete("/{dem_id}/constraints/{constraint_id}", status_code=204)
+def delete_dem_constraint(request: Request, dem_id: str, constraint_id: str) -> None:
+    directory = _dem_directory(request, dem_id)
+    try:
+        delete_constraint(directory, constraint_id)
+    except ConstraintProcessingError as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
 
 

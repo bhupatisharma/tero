@@ -144,6 +144,48 @@ button:focus-visible, input:focus-visible { outline: 2px solid #d85d3e; outline-
 .route-results { display: grid; gap: 6px; margin-top: 10px; padding: 10px; border: 1px solid #cad9c9; border-radius: 4px; background: #edf3e9; color: #465348; font-size: 9px; }
 .route-results strong { color: #315d43; font-size: 10px; }
 .route-results small { color: #777b73; line-height: 1.4; }
+.constraint-note, .constraint-status, .constraint-error { margin: 8px 0; font-size: 9px; line-height: 1.45; }
+.constraint-note { color: #777b73; }
+.constraint-status { color: #536354; }
+.constraint-error { padding: 8px; border-radius: 3px; background: #fae9e3; color: #9c422f; }
+.constraint-form { display: grid; gap: 8px; }
+.constraint-form label, .constraint-draft label { display: grid; gap: 5px; color: #777b73; font-size: 9px; }
+.constraint-form input, .constraint-form select, .constraint-edit input, .constraint-edit select, .constraint-import select, .constraint-import input[type="number"] {
+  width: 100%; min-height: 28px; padding: 5px 7px; border: 1px solid #d5d7ce; border-radius: 3px; background: #fbfaf6; color: #354238; font: 9px var(--mono);
+}
+.constraint-draw-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 7px; }
+.constraint-button { min-height: 32px; border: 1px solid #c9ccc1; border-radius: 4px; background: #faf9f4; color: #465348; font-size: 9px; cursor: pointer; }
+.constraint-button--active { border-color: var(--green); background: #e7efe5; box-shadow: inset 0 0 0 1px var(--green); }
+.constraint-button:disabled { opacity: 0.48; cursor: not-allowed; }
+.constraint-draft { display: grid; gap: 7px; padding: 8px; border: 1px solid #dfe1d7; border-radius: 4px; background: #f9f8f3; color: #536354; font-size: 9px; }
+.constraint-draft button, .constraint-edit button { min-height: 27px; border: 1px solid #bfc6b8; border-radius: 3px; background: #edf3e9; color: #315d43; font-size: 9px; cursor: pointer; }
+.constraint-draft button:disabled { opacity: 0.48; cursor: not-allowed; }
+.constraint-import { display: grid; gap: 7px; margin-top: 12px; padding-top: 11px; border-top: 1px solid #e6e5dc; }
+.constraint-import-options { display: grid; grid-template-columns: 1fr 90px; gap: 7px; }
+.constraint-import input[type="file"] { width: 100%; color: #777b73; font-size: 8px; }
+.constraint-list { display: grid; gap: 7px; margin-top: 12px; }
+.constraint-empty { margin: 0; padding: 10px; border: 1px dashed #d3d4ca; color: #858980; font-size: 9px; text-align: center; }
+.constraint-item { padding: 8px; border: 1px solid #e1e2d9; border-radius: 4px; background: #f9f8f3; }
+.constraint-item--selected { border-color: #6d8a73; box-shadow: inset 0 0 0 1px #9daf9c; }
+.constraint-item--disabled { opacity: 0.65; }
+.constraint-select { width: 100%; display: flex; align-items: center; gap: 8px; padding: 0; border: 0; background: transparent; text-align: left; cursor: pointer; }
+.constraint-select > span:last-child { display: grid; gap: 3px; }
+.constraint-select strong { color: #414940; font-size: 10px; }
+.constraint-select small { color: #858980; font: 8px var(--mono); text-transform: uppercase; }
+.constraint-swatch { width: 22px; height: 22px; flex: 0 0 auto; border: 2px solid #a93828; border-radius: 3px; background: #d85d3e55; }
+.constraint-swatch--soft { border-color: #9b741c; background: #d8a83e55; }
+.constraint-enabled { display: flex; align-items: center; gap: 6px; margin-top: 7px; color: #657064; font-size: 9px; }
+.constraint-enabled input { width: 13px; height: 13px; accent-color: var(--green); }
+.constraint-edit { display: grid; grid-template-columns: 1fr 90px; gap: 6px; margin-top: 8px; }
+.constraint-edit input:first-child { grid-column: 1 / -1; }
+.constraint-edit .constraint-delete { border-color: #dfb2a6; background: #fae9e3; color: #9c422f; grid-column: 1 / -1; }
+.constraint-legend { position: absolute; z-index: 2; right: 18px; top: 17px; display: grid; grid-template-columns: repeat(2, auto); gap: 5px 10px; min-width: 150px; padding: 9px 10px; border: 1px solid #d4d7cd; border-radius: 4px; background: #fbfaf6ed; color: #62685f; font-size: 8px; }
+.constraint-legend strong { grid-column: 1 / -1; color: #414940; font-size: 9px; }
+.constraint-legend i { display: inline-block; width: 9px; height: 9px; margin-right: 4px; border: 1px solid #777c74; vertical-align: -1px; }
+.legend-hard { background: #d85d3e55; border-color: #a93828 !important; }
+.legend-soft { background: #d8a83e55; border-color: #9b741c !important; }
+.legend-disabled { background: #7f837c55; }
+.legend-selected { border: 2px solid #1f3d2b !important; background: transparent; }
 .layer-empty { margin-top: 14px; padding: 17px 10px 15px; border: 1px dashed #d3d4ca; border-radius: 5px; text-align: center; background: #f8f7f1; }
 .empty-mark { width: 22px; height: 22px; display: inline-grid; place-items: center; border-radius: 50%; color: #81877d; border: 1px solid #c9ccc1; font: 15px var(--mono); }
 .layer-empty p { margin: 9px 0 5px; color: #4a514a; font-size: 10px; font-weight: 600; }

@@ -124,6 +124,54 @@ class CostMapInspection(BaseModel):
     factors: dict[str, float | None]
 
 
+class GeographicConstraint(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: str
+    name: str = Field(min_length=1, max_length=120)
+    constraint_type: Literal["hard", "soft"]
+    enabled: bool = True
+    penalty: float = Field(default=0.5, ge=0, le=10, allow_inf_nan=False)
+    kind: Literal["polygon", "circle"]
+    geometry: dict
+    center: dict[str, float] | None = None
+    radius_m: float | None = Field(default=None, ge=0, le=100000)
+
+
+class GeographicConstraintCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(min_length=1, max_length=120)
+    constraint_type: Literal["hard", "soft"]
+    enabled: bool = True
+    penalty: float = Field(default=0.5, ge=0, le=10, allow_inf_nan=False)
+    kind: Literal["polygon", "circle"]
+    geometry: dict
+    center: dict[str, float] | None = None
+    radius_m: float | None = Field(default=None, ge=0, le=100000)
+
+
+class GeographicConstraintUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str | None = Field(default=None, min_length=1, max_length=120)
+    constraint_type: Literal["hard", "soft"] | None = None
+    enabled: bool | None = None
+    penalty: float | None = Field(default=None, ge=0, le=10, allow_inf_nan=False)
+    geometry: dict | None = None
+    center: dict[str, float] | None = None
+    radius_m: float | None = Field(default=None, ge=0, le=100000)
+
+
+class GeographicConstraintImport(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    geojson: dict
+    constraint_type: Literal["hard", "soft"] = "soft"
+    enabled: bool = True
+    penalty: float = Field(default=0.5, ge=0, le=10, allow_inf_nan=False)
+
+
 class GeographicPoint(BaseModel):
     longitude: float = Field(ge=-180, le=180, allow_inf_nan=False, strict=True)
     latitude: float = Field(ge=-90, le=90, allow_inf_nan=False, strict=True)

@@ -123,3 +123,21 @@ export interface CostMapInspection {
   combined_cost: number | null;
   factors: Record<string, number | null>;
 }
+
+export type ConstraintType = "hard" | "soft";
+export type ConstraintKind = "polygon" | "circle";
+
+export interface GeographicConstraint {
+  id: string;
+  name: string;
+  constraint_type: ConstraintType;
+  enabled: boolean;
+  penalty: number;
+  kind: ConstraintKind;
+  geometry: {
+    type: "Polygon" | "MultiPolygon";
+    coordinates: number[][][] | number[][][][];
+  };
+  center: GeographicCoordinates | null;
+  radius_m: number | null;
+}

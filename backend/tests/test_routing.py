@@ -20,6 +20,8 @@ from app.services import routing
 from app.services.cost_map import FACTOR_NAMES, generate_cost_map
 from app.services.dem_processing import process_dem
 from app.services.routing import NoRouteError, RouteCalculationError, calculate_route
+from app.models import GeographicConstraintCreate
+from app.services.constraints import create_constraint
 
 CRS = "EPSG:32610"
 ORIGIN_X = 500_000.0
@@ -395,3 +397,83 @@ def test_phase4_weighted_raster_update_changes_the_subsequent_route(tmp_path) ->
     assert first.distance_m < second.distance_m
     assert first.accumulated_cost < second.accumulated_cost
     assert second.accumulated_cost < 70
+
+
+def _constraint_polygon_for_projected_cells(
+    column_start: int,
+    column_end: int,
+    row_start: int,
+    row_end: int,
+) -> dict:
+    transform = from_origin(ORIGIN_X, ORIGIN_Y, 10, 10)
+    corners = [
+        (column_start, row_start),
+        (column_end, row_start),
+        (column_end, row_end),
+        (column_start, row_end),
+        (column_start, row_start),
+    ]
+    transformer = Transformer.from_crs(CRS, 4326, always_xy=True)
+    coordinates = []
+    for column, row in corners:
+        x = transform.c + column * transform.a
+        y = transform.f + row * transform.e
+        longitude, latitude = transformer.transform(x, y)
+        coordinates.append([longitude, latitude])
+    return {"type": "Polygon", "coordinates": [coordinates]}
+
+
+def test_hard_constraint_blocks_route_and_names_conflict(tmp_path, monkeypatch) -> None:
+    values = np.full((5, 5), 0.1, dtype=np.float32)
+    _write_cost_raster(tmp_path, values)
+    _activate_cost_map(monkeypatch)
+    create_constraint(
+        tmp_path,
+        GeographicConstraintCreate(
+            name="No crossing",
+            constraint_type="hard",
+            enabled=True,
+            penalty=0,
+            kind="polygon",
+            geometry=_constraint_polygon_for_projected_cells(2, 3, 0, 5),
+        ),
+    )
+
+    with pytest.raises(RouteCalculationError, match="No crossing"):
+        calculate_route(
+            tmp_path,
+            "dem-id",
+            _point_for_cell(2, 2),
+            _point_for_cell(2, 4),
+        )
+
+
+def test_soft_constraint_changes_route_cost(tmp_path, monkeypatch) -> None:
+    values = np.full((7, 7), 0.1, dtype=np.float32)
+    _write_cost_raster(tmp_path, values)
+    _activate_cost_map(monkeypatch)
+    baseline = calculate_route(
+        tmp_path,
+        "dem-id",
+        _point_for_cell(3, 0),
+        _point_for_cell(3, 6),
+    )
+    create_constraint(
+        tmp_path,
+        GeographicConstraintCreate(
+            name="Prefer avoidance",
+            constraint_type="soft",
+            enabled=True,
+            penalty=2.0,
+            kind="polygon",
+            geometry=_constraint_polygon_for_projected_cells(3, 4, 2, 5),
+        ),
+    )
+    constrained = calculate_route(
+        tmp_path,
+        "dem-id",
+        _point_for_cell(3, 0),
+        _point_for_cell(3, 6),
+    )
+
+    assert constrained.accumulated_cost > baseline.accumulated_cost

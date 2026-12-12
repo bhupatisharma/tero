@@ -3,6 +3,7 @@ import type {
   CostMapPreferences,
   CostMapState,
   DemMetadata,
+  GeographicConstraint,
   HealthResponse,
   GeographicCoordinates,
   RouteResult,
@@ -312,6 +313,106 @@ export async function calculateRoute(
     throw new Error("Backend returned an invalid route response.");
   }
   return body as RouteResult;
+}
+
+export async function fetchConstraints(demId: string): Promise<GeographicConstraint[]> {
+  if (apiConfigurationError) throw new Error(apiConfigurationError);
+  const response = await fetch(`${API_BASE_URL}/api/dem/${encodeURIComponent(demId)}/constraints`);
+  if (!response.ok) throw new Error(`Could not load constraints (HTTP ${response.status}).`);
+  return await response.json() as GeographicConstraint[];
+}
+
+export async function createConstraint(
+  demId: string,
+  payload: {
+    name: string;
+    constraint_type: "hard" | "soft";
+    enabled: boolean;
+    penalty: number;
+    kind: "polygon" | "circle";
+    geometry: GeographicConstraint["geometry"];
+    center: GeographicCoordinates | null;
+    radius_m: number | null;
+  },
+): Promise<GeographicConstraint> {
+  if (apiConfigurationError) throw new Error(apiConfigurationError);
+  const response = await fetch(`${API_BASE_URL}/api/dem/${encodeURIComponent(demId)}/constraints`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Accept: "application/json" },
+    body: JSON.stringify(payload),
+  });
+  const body: unknown = await response.json().catch(() => null);
+  if (!response.ok) {
+    const detail = typeof body === "object" && body !== null && "detail" in body
+      ? String((body as { detail: unknown }).detail)
+      : `Could not create constraint (HTTP ${response.status}).`;
+    throw new Error(detail);
+  }
+  return body as GeographicConstraint;
+}
+
+export async function updateConstraint(
+  demId: string,
+  constraintId: string,
+  payload: Partial<{
+    name: string;
+    constraint_type: "hard" | "soft";
+    enabled: boolean;
+    penalty: number;
+    geometry: GeographicConstraint["geometry"];
+    center: GeographicCoordinates | null;
+    radius_m: number | null;
+  }>,
+): Promise<GeographicConstraint> {
+  if (apiConfigurationError) throw new Error(apiConfigurationError);
+  const response = await fetch(
+    `${API_BASE_URL}/api/dem/${encodeURIComponent(demId)}/constraints/${encodeURIComponent(constraintId)}`,
+    {
+      method: "PUT",
+      headers: { "Content-Type": "application/json", Accept: "application/json" },
+      body: JSON.stringify(payload),
+    },
+  );
+  const body: unknown = await response.json().catch(() => null);
+  if (!response.ok) {
+    const detail = typeof body === "object" && body !== null && "detail" in body
+      ? String((body as { detail: unknown }).detail)
+      : `Could not update constraint (HTTP ${response.status}).`;
+    throw new Error(detail);
+  }
+  return body as GeographicConstraint;
+}
+
+export async function deleteConstraint(demId: string, constraintId: string): Promise<void> {
+  if (apiConfigurationError) throw new Error(apiConfigurationError);
+  const response = await fetch(
+    `${API_BASE_URL}/api/dem/${encodeURIComponent(demId)}/constraints/${encodeURIComponent(constraintId)}`,
+    { method: "DELETE" },
+  );
+  if (!response.ok) throw new Error(`Could not delete constraint (HTTP ${response.status}).`);
+}
+
+export async function importConstraints(
+  demId: string,
+  geojson: object,
+  constraintType: "hard" | "soft",
+  enabled: boolean,
+  penalty: number,
+): Promise<GeographicConstraint[]> {
+  if (apiConfigurationError) throw new Error(apiConfigurationError);
+  const response = await fetch(`${API_BASE_URL}/api/dem/${encodeURIComponent(demId)}/constraints/import`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Accept: "application/json" },
+    body: JSON.stringify({ geojson, constraint_type: constraintType, enabled, penalty }),
+  });
+  const body: unknown = await response.json().catch(() => null);
+  if (!response.ok) {
+    const detail = typeof body === "object" && body !== null && "detail" in body
+      ? String((body as { detail: unknown }).detail)
+      : `Could not import GeoJSON (HTTP ${response.status}).`;
+    throw new Error(detail);
+  }
+  return body as GeographicConstraint[];
 }
 
 export function costMapPreviewUrl(demId: string, layer: string, version?: string | null): string {

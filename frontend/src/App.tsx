@@ -4,12 +4,17 @@ import Sidebar from "./components/Sidebar/Sidebar";
 import { useBackendHealth } from "./hooks/useBackendHealth";
 import {
   calculateRoute,
+  createConstraint,
+  deleteConstraint,
   deleteDem,
+  fetchConstraints,
   fetchDem,
   fetchCostMapInspection,
   fetchCostMapState,
   fetchSupportingLayers,
   updateCostMap,
+  updateConstraint,
+  importConstraints,
   uploadDem,
 } from "./services/api";
 import type {
@@ -17,6 +22,7 @@ import type {
   CostMapPreferences,
   CostMapState,
   DemMetadata,
+  GeographicConstraint,
   GeographicCoordinates,
   MapState,
   RouteResult,
@@ -75,6 +81,30 @@ function preferencesFromState(state: CostMapState): CostMapPreferences {
   };
 }
 
+function circleGeoJson(center: GeographicCoordinates, radiusMeters: number): GeographicConstraint["geometry"] {
+  const earthRadius = 6378137;
+  const latitude = center.latitude * Math.PI / 180;
+  const longitude = center.longitude * Math.PI / 180;
+  const angularDistance = radiusMeters / earthRadius;
+  const coordinates: number[][] = [];
+  for (let index = 0; index <= 64; index += 1) {
+    const bearing = 2 * Math.PI * index / 64;
+    const nextLatitude = Math.asin(
+      Math.sin(latitude) * Math.cos(angularDistance)
+      + Math.cos(latitude) * Math.sin(angularDistance) * Math.cos(bearing),
+    );
+    const nextLongitude = longitude + Math.atan2(
+      Math.sin(bearing) * Math.sin(angularDistance) * Math.cos(latitude),
+      Math.cos(angularDistance) - Math.sin(latitude) * Math.sin(nextLatitude),
+    );
+    coordinates.push([
+      ((nextLongitude * 180 / Math.PI + 540) % 360) - 180,
+      nextLatitude * 180 / Math.PI,
+    ]);
+  }
+  return { type: "Polygon", coordinates: [coordinates] };
+}
+
 export default function App() {
   const backend = useBackendHealth();
   const [mapState, setMapState] = useState<MapState>("loading");
@@ -124,6 +154,15 @@ export default function App() {
   const [routeCalculating, setRouteCalculating] = useState(false);
   const [routeStatus, setRouteStatus] = useState("");
   const [routeError, setRouteError] = useState("");
+  const [constraints, setConstraints] = useState<GeographicConstraint[]>([]);
+  const [selectedConstraintId, setSelectedConstraintId] = useState<string | null>(null);
+  const [redrawConstraintId, setRedrawConstraintId] = useState<string | null>(null);
+  const [constraintDrawMode, setConstraintDrawMode] = useState<"polygon" | "circle" | null>(null);
+  const [draftPolygon, setDraftPolygon] = useState<GeographicCoordinates[]>([]);
+  const [circleCenter, setCircleCenter] = useState<GeographicCoordinates | null>(null);
+  const [circleRadius, setCircleRadius] = useState(1000);
+  const [constraintStatus, setConstraintStatus] = useState("");
+  const [constraintError, setConstraintError] = useState("");
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const uploadControllerRef = useRef<AbortController | null>(null);
   const costMapRef = useRef<CostMapState | null>(null);
@@ -159,6 +198,28 @@ export default function App() {
       cancelled = true;
     };
   }, []);
+
+  useEffect(() => {
+    if (!dem) {
+      setConstraints([]);
+      setSelectedConstraintId(null);
+      setConstraintDrawMode(null);
+      setDraftPolygon([]);
+      setCircleCenter(null);
+      return;
+    }
+    let cancelled = false;
+    void fetchConstraints(dem.dem_id)
+      .then((result) => {
+        if (!cancelled) setConstraints(result);
+      })
+      .catch((error: unknown) => {
+        if (!cancelled) setConstraintError(error instanceof Error ? error.message : "Could not load constraints.");
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [dem]);
 
   useEffect(() => {
     costRequestVersionRef.current += 1;
@@ -330,6 +391,175 @@ export default function App() {
     setMapDetail(detail);
   };
 
+  const markConstraintsChanged = () => {
+    invalidateRouteCalculation();
+    setRouteResult(null);
+    setRouteStatus("Constraints changed. Recalculate the route to apply the updated areas.");
+  };
+
+  const handleConstraintMapSelect = (coordinates: GeographicCoordinates) => {
+    if (constraintDrawMode === "polygon") {
+      setDraftPolygon((current) => [...current, coordinates]);
+    } else if (constraintDrawMode === "circle") {
+      setCircleCenter(coordinates);
+    }
+  };
+
+  const handleConstraintDrawModeChange = (mode: "polygon" | "circle" | null) => {
+    setConstraintDrawMode(mode);
+    if (mode === "polygon") setDraftPolygon([]);
+    if (mode === "circle") setCircleCenter(null);
+  };
+
+  const handleCreatePolygonConstraint = async (
+    name: string,
+    type: "hard" | "soft",
+    penalty: number,
+  ) => {
+    if (!dem || draftPolygon.length < 3) return;
+    const ring = [...draftPolygon.map((point) => [point.longitude, point.latitude]), [
+      draftPolygon[0].longitude,
+      draftPolygon[0].latitude,
+    ]];
+    const geometry: GeographicConstraint["geometry"] = { type: "Polygon", coordinates: [ring] };
+    setConstraintError("");
+    try {
+      if (redrawConstraintId) {
+        const updated = await updateConstraint(dem.dem_id, redrawConstraintId, { geometry });
+        setConstraints((current) => current.map((item) => item.id === updated.id ? updated : item));
+      } else {
+        const created = await createConstraint(dem.dem_id, {
+          name: name || "Unnamed constraint",
+          constraint_type: type,
+          enabled: true,
+          penalty,
+          kind: "polygon",
+          geometry,
+          center: null,
+          radius_m: null,
+        });
+        setConstraints((current) => [...current, created]);
+      }
+      setDraftPolygon([]);
+      setConstraintDrawMode(null);
+      setRedrawConstraintId(null);
+      markConstraintsChanged();
+      setConstraintStatus(redrawConstraintId ? "Polygon constraint updated." : "Polygon constraint created.");
+    } catch (error) {
+      setConstraintError(error instanceof Error ? error.message : "Could not save polygon constraint.");
+    }
+  };
+
+  const handleCreateCircleConstraint = async (
+    name: string,
+    type: "hard" | "soft",
+    penalty: number,
+  ) => {
+    if (!dem || !circleCenter || circleRadius <= 0) return;
+    setConstraintError("");
+    try {
+      const created = await createConstraint(dem.dem_id, {
+        name: name || "Unnamed constraint",
+        constraint_type: type,
+        enabled: true,
+        penalty,
+        kind: "circle",
+        geometry: circleGeoJson(circleCenter, circleRadius),
+        center: circleCenter,
+        radius_m: circleRadius,
+      });
+      setConstraints((current) => [...current, created]);
+      setCircleCenter(null);
+      setConstraintDrawMode(null);
+      markConstraintsChanged();
+      setConstraintStatus("Circular constraint created.");
+    } catch (error) {
+      setConstraintError(error instanceof Error ? error.message : "Could not save circular constraint.");
+    }
+  };
+
+  const handleUpdateConstraint = async (
+    id: string,
+    payload: {
+      name?: string;
+      constraint_type?: "hard" | "soft";
+      enabled?: boolean;
+      penalty?: number;
+      radius_m?: number;
+      geometry?: GeographicConstraint["geometry"];
+      center?: GeographicCoordinates | null;
+    },
+  ) => {
+    if (!dem) return;
+    const existing = constraints.find((constraint) => constraint.id === id);
+    if (existing?.kind === "circle" && existing.center) {
+      const center = payload.center ?? existing.center;
+      const radius = payload.radius_m ?? existing.radius_m ?? 1000;
+      if (payload.center !== undefined || payload.radius_m !== undefined) {
+        payload = {
+          ...payload,
+          center,
+          radius_m: radius,
+          geometry: circleGeoJson(center, radius),
+        };
+      }
+    }
+    setConstraintError("");
+    try {
+      const updated = await updateConstraint(dem.dem_id, id, payload);
+      setConstraints((current) => current.map((item) => item.id === id ? updated : item));
+      markConstraintsChanged();
+      setConstraintStatus("Constraint updated.");
+    } catch (error) {
+      setConstraintError(error instanceof Error ? error.message : "Could not update constraint.");
+    }
+  };
+
+  const handleDeleteConstraint = async (id: string) => {
+    if (!dem) return;
+    setConstraintError("");
+    try {
+      await deleteConstraint(dem.dem_id, id);
+      setConstraints((current) => current.filter((item) => item.id !== id));
+      if (selectedConstraintId === id) setSelectedConstraintId(null);
+      markConstraintsChanged();
+      setConstraintStatus("Constraint deleted.");
+    } catch (error) {
+      setConstraintError(error instanceof Error ? error.message : "Could not delete constraint.");
+    }
+  };
+
+  const handleImportConstraints = async (
+    file: File,
+    type: "hard" | "soft",
+    penalty: number,
+  ) => {
+    if (!dem) return;
+    setConstraintError("");
+    try {
+      const text = await file.text();
+      let geojson: object;
+      try {
+        geojson = JSON.parse(text) as object;
+      } catch {
+        throw new Error("The selected file is not valid JSON.");
+      }
+      const imported = await importConstraints(dem.dem_id, geojson, type, true, penalty);
+      setConstraints(imported);
+      markConstraintsChanged();
+      setConstraintStatus(`Imported ${imported.length} constraint${imported.length === 1 ? "" : "s"}.`);
+    } catch (error) {
+      setConstraintError(error instanceof Error ? error.message : "Could not import GeoJSON.");
+    }
+  };
+
+  const handleRedrawPolygon = (id: string) => {
+    setSelectedConstraintId(id);
+    setRedrawConstraintId(id);
+    setDraftPolygon([]);
+    setConstraintDrawMode("polygon");
+  };
+
   const handleGenerateCostMap = async () => {
     if (!dem || !costPreferences) return;
     costRequestVersionRef.current += 1;
@@ -370,6 +600,16 @@ export default function App() {
     setRouteResult(null);
     setRouteError("");
     setRouteStatus("Start point selected. Calculate a route when both points are valid.");
+  };
+
+  const handleRouteSelectionModeChange = (mode: RouteSelectionMode) => {
+    setRouteSelectionMode(mode);
+    if (mode) {
+      setConstraintDrawMode(null);
+      setDraftPolygon([]);
+      setCircleCenter(null);
+      setRedrawConstraintId(null);
+    }
   };
 
   const handleRouteDestinationSelect = (coordinates: GeographicCoordinates) => {
@@ -511,11 +751,29 @@ export default function App() {
           routeCalculating={routeCalculating}
           routeStatus={routeStatus}
           routeError={routeError}
-          onRouteSelectionModeChange={setRouteSelectionMode}
+          onRouteSelectionModeChange={handleRouteSelectionModeChange}
           onRouteStartClear={handleRouteStartClear}
           onRouteDestinationClear={handleRouteDestinationClear}
           onCalculateRoute={() => void handleCalculateRoute()}
           onClearRoute={handleClearRoute}
+          constraints={constraints}
+          selectedConstraintId={selectedConstraintId}
+          constraintDrawMode={constraintDrawMode}
+          draftPolygon={draftPolygon}
+          circleCenter={circleCenter}
+          circleRadius={circleRadius}
+          constraintStatus={constraintStatus}
+          constraintError={constraintError}
+          onConstraintSelect={setSelectedConstraintId}
+          onConstraintDrawModeChange={handleConstraintDrawModeChange}
+          onCircleCenterChange={setCircleCenter}
+          onCircleRadiusChange={setCircleRadius}
+          onCreatePolygonConstraint={handleCreatePolygonConstraint}
+          onCreateCircleConstraint={handleCreateCircleConstraint}
+          onUpdateConstraint={handleUpdateConstraint}
+          onDeleteConstraint={handleDeleteConstraint}
+          onImportConstraints={handleImportConstraints}
+          onRedrawPolygon={handleRedrawPolygon}
           isOpen={sidebarOpen}
         />
         <section className="map-workspace" aria-label="Map view">
@@ -537,12 +795,19 @@ export default function App() {
             routeDestination={routeDestination}
             routeSelectionMode={routeSelectionMode}
             routeResult={routeResult}
+            constraints={constraints}
+            selectedConstraintId={selectedConstraintId}
+            constraintDrawMode={constraintDrawMode}
+            draftPolygon={draftPolygon}
+            circleCenter={circleCenter}
+            circleRadius={circleRadius}
             onMapStateChange={updateMapState}
             onZoomChange={setZoom}
             onCursorChange={setCursorCoordinates}
             onLocationSelect={setSelectedCoordinates}
             onRouteStartSelect={handleRouteStartSelect}
             onRouteDestinationSelect={handleRouteDestinationSelect}
+            onConstraintMapSelect={handleConstraintMapSelect}
           />
           <div className="map-readout" aria-live="polite">
             <span className="readout-icon" aria-hidden="true">+</span>

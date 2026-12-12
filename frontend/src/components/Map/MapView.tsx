@@ -5,7 +5,7 @@ import {
   NavigationControl,
   setWorkerUrl,
 } from "maplibre-gl";
-import type { FeatureCollection, LineString } from "geojson";
+import type { FeatureCollection, LineString, Polygon } from "geojson";
 import type { GeoJSONSource } from "maplibre-gl";
 import type { MutableRefObject } from "react";
 import mapWorkerUrl from "maplibre-gl/dist/maplibre-gl-worker.mjs?url";
@@ -18,6 +18,7 @@ import {
 import type {
   CostMapState,
   DemMetadata,
+  GeographicConstraint,
   GeographicCoordinates,
   MapState,
   RouteResult,
@@ -45,12 +46,19 @@ interface MapViewProps {
   routeDestination: GeographicCoordinates | null;
   routeSelectionMode: RouteSelectionMode;
   routeResult: RouteResult | null;
+  constraints: GeographicConstraint[];
+  selectedConstraintId: string | null;
+  constraintDrawMode: "polygon" | "circle" | null;
+  draftPolygon: GeographicCoordinates[];
+  circleCenter: GeographicCoordinates | null;
+  circleRadius: number;
   onMapStateChange: (state: MapState, detail?: string) => void;
   onZoomChange: (zoom: number) => void;
   onCursorChange: (coordinates: GeographicCoordinates | null) => void;
   onLocationSelect: (coordinates: GeographicCoordinates) => void;
   onRouteStartSelect: (coordinates: GeographicCoordinates) => void;
   onRouteDestinationSelect: (coordinates: GeographicCoordinates) => void;
+  onConstraintMapSelect: (coordinates: GeographicCoordinates) => void;
 }
 
 function setBaseMapVisibility(map: MapLibreMap, visible: boolean) {
@@ -60,6 +68,8 @@ function setBaseMapVisibility(map: MapLibreMap, visible: boolean) {
     "dem-footprint",
     "route-line-casing",
     "route-line",
+    "constraint-fill",
+    "constraint-line",
   ]);
   for (const layer of map.getStyle()?.layers ?? []) {
     if (!managedLayers.has(layer.id) && !layer.id.startsWith("cost-")) {
@@ -113,6 +123,81 @@ function routeGeoJson(route: RouteResult | null): FeatureCollection<LineString> 
   };
 }
 
+function circlePolygon(center: GeographicCoordinates, radiusMeters: number): Polygon {
+  const earthRadius = 6378137;
+  const latitude = center.latitude * Math.PI / 180;
+  const longitude = center.longitude * Math.PI / 180;
+  const angularDistance = radiusMeters / earthRadius;
+  const coordinates: [number, number][] = [];
+  for (let index = 0; index <= 64; index += 1) {
+    const bearing = 2 * Math.PI * index / 64;
+    const nextLatitude = Math.asin(
+      Math.sin(latitude) * Math.cos(angularDistance)
+      + Math.cos(latitude) * Math.sin(angularDistance) * Math.cos(bearing),
+    );
+    const nextLongitude = longitude + Math.atan2(
+      Math.sin(bearing) * Math.sin(angularDistance) * Math.cos(latitude),
+      Math.cos(angularDistance) - Math.sin(latitude) * Math.sin(nextLatitude),
+    );
+    coordinates.push([
+      ((nextLongitude * 180 / Math.PI + 540) % 360) - 180,
+      nextLatitude * 180 / Math.PI,
+    ]);
+  }
+  return { type: "Polygon", coordinates: [coordinates] };
+}
+
+function constraintGeoJson(
+  constraints: GeographicConstraint[],
+  selectedId: string | null,
+  draftPolygon: GeographicCoordinates[],
+  circleCenter: GeographicCoordinates | null,
+  circleRadius: number,
+): FeatureCollection {
+  const features: FeatureCollection["features"] = constraints.map((constraint) => ({
+    type: "Feature",
+    properties: {
+      type: constraint.constraint_type,
+      enabled: constraint.enabled,
+      selected: constraint.id === selectedId,
+      name: constraint.name,
+    },
+    geometry: constraint.geometry as Polygon,
+  }));
+  if (draftPolygon.length >= 1) {
+    if (draftPolygon.length >= 3) {
+      features.push({
+        type: "Feature",
+        properties: { type: "draft", enabled: true, selected: true, name: "Draft polygon" },
+        geometry: {
+          type: "Polygon",
+          coordinates: [[
+            ...draftPolygon.map((point) => [point.longitude, point.latitude]),
+            [draftPolygon[0].longitude, draftPolygon[0].latitude],
+          ]],
+        },
+      });
+    } else {
+      features.push({
+        type: "Feature",
+        properties: { type: "draft", enabled: true, selected: true, name: "Draft polygon" },
+        geometry: {
+          type: "LineString",
+          coordinates: draftPolygon.map((point) => [point.longitude, point.latitude]),
+        },
+      });
+    }
+  }
+  if (circleCenter) {
+    features.push({
+      type: "Feature",
+      properties: { type: "draft", enabled: true, selected: true, name: "Draft circle" },
+      geometry: circlePolygon(circleCenter, circleRadius),
+    });
+  }
+  return { type: "FeatureCollection", features };
+}
+
 function ensureRouteLayers(map: MapLibreMap, route: RouteResult | null) {
   const source = map.getSource("route-source") as GeoJSONSource | undefined;
   if (source) {
@@ -140,6 +225,70 @@ function ensureRouteLayers(map: MapLibreMap, route: RouteResult | null) {
   }
   map.moveLayer("route-line-casing");
   map.moveLayer("route-line");
+}
+
+function ensureConstraintLayers(
+  map: MapLibreMap,
+  constraints: GeographicConstraint[],
+  selectedId: string | null,
+  draftPolygon: GeographicCoordinates[],
+  circleCenter: GeographicCoordinates | null,
+  circleRadius: number,
+) {
+  const data = constraintGeoJson(constraints, selectedId, draftPolygon, circleCenter, circleRadius);
+  const source = map.getSource("constraint-source") as GeoJSONSource | undefined;
+  if (source) {
+    source.setData(data);
+  } else {
+    map.addSource("constraint-source", { type: "geojson", data });
+  }
+  if (!map.getLayer("constraint-fill")) {
+    map.addLayer({
+      id: "constraint-fill",
+      type: "fill",
+      source: "constraint-source",
+      paint: {
+        "fill-color": [
+          "case",
+          ["==", ["get", "enabled"], false], "#7f837c",
+          ["==", ["get", "type"], "hard"], "#d85d3e",
+          ["==", ["get", "type"], "soft"], "#d8a83e",
+          "#5e806a",
+        ],
+        "fill-opacity": [
+          "case",
+          ["==", ["get", "selected"], true], 0.42,
+          ["==", ["get", "enabled"], false], 0.16,
+          0.24,
+        ],
+      },
+    });
+  }
+  if (!map.getLayer("constraint-line")) {
+    map.addLayer({
+      id: "constraint-line",
+      type: "line",
+      source: "constraint-source",
+      paint: {
+        "line-color": [
+          "case",
+          ["==", ["get", "enabled"], false], "#777c74",
+          ["==", ["get", "selected"], true], "#1f3d2b",
+          ["==", ["get", "type"], "hard"], "#a93828",
+          ["==", ["get", "type"], "soft"], "#9b741c",
+          "#315d43",
+        ],
+        "line-width": [
+          "case",
+          ["==", ["get", "selected"], true], 3,
+          2,
+        ],
+        "line-dasharray": ["case", ["==", ["get", "enabled"], false], ["literal", [3, 2]], ["literal", [1, 0]]],
+      },
+    });
+  }
+  map.moveLayer("constraint-fill");
+  map.moveLayer("constraint-line");
 }
 
 function syncRouteMarker(
@@ -357,12 +506,19 @@ export default function MapView({
   routeDestination,
   routeSelectionMode,
   routeResult,
+  constraints,
+  selectedConstraintId,
+  constraintDrawMode,
+  draftPolygon,
+  circleCenter,
+  circleRadius,
   onMapStateChange,
   onZoomChange,
   onCursorChange,
   onLocationSelect,
   onRouteStartSelect,
   onRouteDestinationSelect,
+  onConstraintMapSelect,
 }: MapViewProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const mapRef = useRef<MapLibreMap | null>(null);
@@ -384,6 +540,7 @@ export default function MapView({
   const routeDestinationRef = useRef(routeDestination);
   const routeResultRef = useRef(routeResult);
   const routeSelectionModeRef = useRef(routeSelectionMode);
+  const constraintDrawModeRef = useRef(constraintDrawMode);
   const styleLoadedRef = useRef(false);
   const callbacksRef = useRef({
     onMapStateChange,
@@ -392,6 +549,7 @@ export default function MapView({
     onLocationSelect,
     onRouteStartSelect,
     onRouteDestinationSelect,
+    onConstraintMapSelect,
   });
   const generatedCostLayers = Object.entries(costMap?.factors ?? {})
     .filter(([, factor]) => factor.generated)
@@ -410,6 +568,7 @@ export default function MapView({
       onLocationSelect,
       onRouteStartSelect,
       onRouteDestinationSelect,
+      onConstraintMapSelect,
     };
   }, [
     onMapStateChange,
@@ -418,6 +577,7 @@ export default function MapView({
     onLocationSelect,
     onRouteStartSelect,
     onRouteDestinationSelect,
+    onConstraintMapSelect,
   ]);
 
   useEffect(() => {
@@ -435,6 +595,7 @@ export default function MapView({
     routeDestinationRef.current = routeDestination;
     routeResultRef.current = routeResult;
     routeSelectionModeRef.current = routeSelectionMode;
+    constraintDrawModeRef.current = constraintDrawMode;
   }, [
     dem,
     demVisible,
@@ -450,6 +611,7 @@ export default function MapView({
     routeDestination,
     routeResult,
     routeSelectionMode,
+    constraintDrawMode,
   ]);
 
   useEffect(() => {
@@ -492,6 +654,7 @@ export default function MapView({
       addSupportingLayers(map, demRef.current, supportingLayersRef.current, supportingVisibilityRef.current, supportingOpacityRef.current);
       addCostLayers(map, demRef.current, costMapRef.current, costVisibleRef.current, costFactorVisibilityRef.current);
       ensureRouteLayers(map, routeResultRef.current);
+      ensureConstraintLayers(map, constraints, selectedConstraintId, draftPolygon, circleCenter, circleRadius);
       syncRouteMarker(map, startMarkerRef, routeStartRef.current, "#24734f");
       syncRouteMarker(map, destinationMarkerRef, routeDestinationRef.current, "#d85d3e");
       applyDemVisibility(map, demVisibleRef.current, hillshadeVisibleRef.current, hillshadeOpacityRef.current);
@@ -525,6 +688,8 @@ export default function MapView({
         callbacksRef.current.onRouteStartSelect(coordinates);
       } else if (routeSelectionModeRef.current === "destination") {
         callbacksRef.current.onRouteDestinationSelect(coordinates);
+      } else if (constraintDrawModeRef.current) {
+        callbacksRef.current.onConstraintMapSelect(coordinates);
       } else {
         markerRef.current?.remove();
         markerRef.current = new Marker({ color: "#d85d3e" })
@@ -569,6 +734,19 @@ export default function MapView({
     if (!map || !styleLoadedRef.current) return;
     addSupportingLayers(map, dem, supportingLayers, supportingVisibility, supportingOpacity);
   }, [dem, supportingLayers, supportingVisibility, supportingOpacity]);
+
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !styleLoadedRef.current) return;
+    ensureConstraintLayers(
+      map,
+      constraints,
+      selectedConstraintId,
+      draftPolygon,
+      circleCenter,
+      circleRadius,
+    );
+  }, [constraints, selectedConstraintId, draftPolygon, circleCenter, circleRadius]);
 
   useEffect(() => {
     const map = mapRef.current;
@@ -619,6 +797,22 @@ export default function MapView({
       {routeSelectionMode && (
         <div className="route-map-instruction" aria-live="polite">
           Click the map to select the {routeSelectionMode === "start" ? "start point" : "destination"}.
+        </div>
+      )}
+      {constraintDrawMode && (
+        <div className="route-map-instruction" aria-live="polite">
+          {constraintDrawMode === "polygon"
+            ? "Click map points to draw a polygon, then finish it in the sidebar."
+            : "Click the map to select the circle centre, then save it in the sidebar."}
+        </div>
+      )}
+      {constraints.length > 0 && (
+        <div className="constraint-legend" aria-label="Geographical constraint legend">
+          <strong>Constraints</strong>
+          <span><i className="legend-hard" /> Hard</span>
+          <span><i className="legend-soft" /> Soft</span>
+          <span><i className="legend-disabled" /> Disabled</span>
+          <span><i className="legend-selected" /> Selected</span>
         </div>
       )}
     </div>
