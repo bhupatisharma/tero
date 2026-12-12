@@ -184,13 +184,35 @@ class RouteRequest(BaseModel):
     destination: GeographicPoint
 
 
+class RouteAlternativesRequest(RouteRequest):
+    requested_count: int = Field(default=3, ge=1, le=5, strict=True)
+
+
 class RouteLineGeometry(BaseModel):
     type: Literal["LineString"] = "LineString"
     coordinates: list[tuple[float, float]]
 
 
 class RouteResponse(BaseModel):
+    route_id: str = "route-1"
+    name: str = "Route 1"
     geometry: RouteLineGeometry
     distance_m: float
     accumulated_cost: float
+    average_slope_degrees: float | None = None
+    maximum_slope_degrees: float | None = None
+    average_elevation_m: float | None = None
+    minimum_elevation_m: float | None = None
+    maximum_elevation_m: float | None = None
+    elevation_gain_m: float | None = None
+    elevation_loss_m: float | None = None
+    average_vegetation_index: float | None = None
+    average_environmental_cost: float | None = None
     calculation_status: Literal["success"] = "success"
+
+
+class RouteAlternativesResponse(BaseModel):
+    routes: list[RouteResponse]
+    requested_count: int
+    returned_count: int
+    message: str | None = None

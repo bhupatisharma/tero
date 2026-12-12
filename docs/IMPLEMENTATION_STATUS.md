@@ -52,6 +52,16 @@
 - Added hard-point validation and stale-route clearing after constraint mutations.
 - Added synthetic constraint import/geometry and hard/soft routing tests.
 
+## Phase 7 Completed
+
+- Added `POST /api/dem/{dem_id}/routes/alternatives`, requesting 1–5 results (default 3) and reusing the existing A* engine for each candidate.
+- Added cumulative, in-memory route-cell penalties and shared-cell similarity rejection. Hard masks and Phase 6 soft penalties remain applied; Phase 4 `combined.tif` is never modified.
+- Added an explicit partial-results message for cases where fewer distinct routes are found; the initial path still reports the existing routing errors when no route exists.
+- Added per-route distance, accumulated cost, path slope and elevation summaries; vegetation index and environmental cost are nullable and only populated when source rasters have valid samples.
+- Added comparison selection and map route colors/highlighting, including selecting routes by clicking on the map. Route alternatives clear when either endpoint, the cost map, or constraints change.
+- Documented that alternative generation is a heuristic and not mathematically optimal K-shortest routing.
+- Added synthetic tests for route diversity, similarity filtering, hard-constraint preservation, available/unavailable statistics, endpoint output, fewer-than-requested routes and original-raster preservation.
+
 ## Supporting Data Fetch Improvements
 
 - Sentinel-2 retrieval now evaluates up to 100 recent candidates and selects the best-overlapping, lowest-cloud scene per intersecting MGRS tile. B04/B08/SCL are warped only into each selected scene's DEM-grid window, and the on-disk NDVI stack is combined in fixed-size windows.
@@ -66,10 +76,10 @@
 
 ## Tests and Platform Coverage
 
-- Backend: 55 pytest tests passed on Linux with Python 3.14, including Phase 6 constraint import, hard/soft routing and original-raster preservation coverage.
+- Backend: 60 pytest tests passed on Linux with Python 3.14, including synthetic alternative generation, diversity filtering, hard-constraint preservation, single-route handling, route statistics, API response, and original-raster preservation.
 - The project environment specifies Python 3.12; Python 3.12 and Windows were not manually tested here.
-- Frontend: 13 Vitest tests passed, TypeScript compilation passed, and the Vite production build completed with Node.js 22. The build reports a large JavaScript chunk warning (about 1.35 MB uncompressed).
-- Phase 5 routing: 16 focused pytest tests passed on Linux with the available Python environment, including a real Phase 4 weight/class-cost regeneration that changes the chosen path. Frontend validation for this phase could not run in the current shell because `npm`/Node.js is unavailable and VS Code test discovery did not expose the Vitest tests.
+- Frontend: 23 Vitest tests passed, TypeScript compilation passed, and the Vite production build completed with Node.js 24.15.0. The build reports a large JavaScript chunk warning (about 1.38 MB uncompressed).
+- Phase 7 focused routing tests passed as part of the full backend suite; frontend comparison selection, API request, type check, and production build checks passed.
 - Live smoke test: a synthetic 64 × 64 projected DEM uploaded successfully; cost-map generation and weight-only updates returned HTTP 200; disabling land cover removed it from the active factors; the combined preview returned PNG and point inspection returned a valid cost. ESA WorldCover and Sentinel-2 data became available during the run. OpenStreetMap water, road and river queries timed out; these unavailable sources did not prevent cost generation.
 
 ## Known Limitations
@@ -87,7 +97,5 @@
 
 ## Remaining Work
 
-- Run frontend constraint Vitest and TypeScript/build checks when Node.js/npm are available.
 - Run the Python 3.12 environment and Windows CI checks in their target environments.
-- Run the Phase 5 frontend Vitest, TypeScript check, and production build in a Node.js-enabled environment.
 - Consider tiled raster delivery and persistent upload lifecycle controls before supporting large multi-user deployments.

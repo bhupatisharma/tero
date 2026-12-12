@@ -6,6 +6,7 @@ import type {
   GeographicConstraint,
   HealthResponse,
   GeographicCoordinates,
+  RouteAlternativesResponse,
   RouteResult,
   SupportingLayerStatus,
   SupportingLayersResponse,
@@ -413,6 +414,51 @@ export async function importConstraints(
     throw new Error(detail);
   }
   return body as GeographicConstraint[];
+}
+
+export async function calculateRouteAlternatives(
+  demId: string,
+  start: GeographicCoordinates,
+  destination: GeographicCoordinates,
+  requestedCount = 3,
+): Promise<RouteAlternativesResponse> {
+  if (apiConfigurationError) throw new Error(apiConfigurationError);
+  const response = await fetch(
+    `${API_BASE_URL}/api/dem/${encodeURIComponent(demId)}/routes/alternatives`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Accept: "application/json" },
+      body: JSON.stringify({ start, destination, requested_count: requestedCount }),
+    },
+  );
+  const body: unknown = await response.json().catch(() => null);
+  if (!response.ok) {
+    const detail = typeof body === "object" && body !== null && "detail" in body
+      ? String((body as { detail: unknown }).detail)
+      : `Alternative route calculation failed (HTTP ${response.status}).`;
+    throw new Error(detail);
+  }
+  if (
+    typeof body !== "object" ||
+    body === null ||
+    !Array.isArray((body as Partial<RouteAlternativesResponse>).routes) ||
+    typeof (body as Partial<RouteAlternativesResponse>).requested_count !== "number" ||
+    typeof (body as Partial<RouteAlternativesResponse>).returned_count !== "number" ||
+    (body as RouteAlternativesResponse).returned_count !== (body as RouteAlternativesResponse).routes.length ||
+    !(body as RouteAlternativesResponse).routes.every((route) =>
+      typeof route.route_id === "string" &&
+      typeof route.name === "string" &&
+      route.geometry?.type === "LineString" &&
+      Array.isArray(route.geometry.coordinates) &&
+      route.geometry.coordinates.length >= 2 &&
+      typeof route.distance_m === "number" &&
+      typeof route.accumulated_cost === "number" &&
+      route.calculation_status === "success",
+    )
+  ) {
+    throw new Error("Backend returned invalid alternative routes.");
+  }
+  return body as RouteAlternativesResponse;
 }
 
 export function costMapPreviewUrl(demId: string, layer: string, version?: string | null): string {

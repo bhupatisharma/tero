@@ -63,6 +63,9 @@ interface SidebarProps {
   routeDestination: GeographicCoordinates | null;
   routeSelectionMode: RouteSelectionMode;
   routeResult: RouteResult | null;
+  routeAlternatives: RouteResult[];
+  selectedRouteId: string | null;
+  requestedRouteCount: number;
   costMapDirty: boolean;
   routeCalculating: boolean;
   routeStatus: string;
@@ -70,7 +73,9 @@ interface SidebarProps {
   onRouteSelectionModeChange: (mode: RouteSelectionMode) => void;
   onRouteStartClear: () => void;
   onRouteDestinationClear: () => void;
-  onCalculateRoute: () => void;
+  onCalculateRoute: (requestedCount: number) => void;
+  onRequestedRouteCountChange: (count: number) => void;
+  onRouteSelect: (route: RouteResult) => void;
   onClearRoute: () => void;
   constraints: GeographicConstraint[];
   selectedConstraintId: string | null;
@@ -208,6 +213,9 @@ export default function Sidebar(props: SidebarProps) {
         destination={props.routeDestination}
         selectionMode={props.routeSelectionMode}
         route={props.routeResult}
+        alternatives={props.routeAlternatives}
+        selectedRouteId={props.selectedRouteId}
+        requestedCount={props.requestedRouteCount}
         isCalculating={props.routeCalculating}
         status={props.routeStatus}
         error={props.routeError}
@@ -215,6 +223,8 @@ export default function Sidebar(props: SidebarProps) {
         onStartClear={props.onRouteStartClear}
         onDestinationClear={props.onRouteDestinationClear}
         onCalculate={props.onCalculateRoute}
+        onRequestedCountChange={props.onRequestedRouteCountChange}
+        onRouteSelect={props.onRouteSelect}
         onRouteClear={props.onClearRoute}
       />
       <StatusPanel backend={props.backend} mapState={props.mapState} mapDetail={props.mapDetail} />

@@ -2,7 +2,7 @@
 
 ## Overview
 
-The application is split into independently runnable frontend and backend projects. The React client owns the interface, map interactions, and API requests. FastAPI owns DEM validation, metadata extraction, coordinate transformations, hillshade generation, optional geographical data retrieval, raster cost-map generation, and Phase 5 A* routing from the generated combined raster. Restrictions and route analysis beyond the initial route are not included.
+The application is split into independently runnable frontend and backend projects. The React client owns the interface, map interactions, and API requests. FastAPI owns DEM validation, metadata extraction, coordinate transformations, hillshade generation, optional geographical data retrieval, raster cost-map generation, CRS-aware A* routing, Phase 6 constraints, and heuristic Phase 7 route alternatives.
 
 ## Frontend
 
@@ -81,6 +81,12 @@ Each uploaded DEM owns a `constraints.json` file containing named WGS84 Polygon 
 Before A* calculation, enabled constraints are transformed from WGS84 into the combined raster CRS and rasterized with the DEM affine transform. Hard constraints produce separate inaccessible masks; soft constraints produce a maximum-penalty overlay whose values are added to the original cell costs only in memory. The combined cost raster and uploaded DEM remain unchanged. Rasterized soft penalties are also included in the accelerated and fallback A* cost arrays. Start/destination validation checks hard masks first and reports the conflicting constraint name.
 
 Constraint mutations invalidate the displayed frontend route state, and subsequent route requests always reload the constraint file and rebuild temporary routing masks.
+
+### Phase 7 Alternative Routes
+
+`POST /api/dem/{dem_id}/routes/alternatives` accepts the Phase 5 start/destination points and an optional requested count from 1 to 5 (default 3). The initial path uses the unmodified cost surface and current enabled constraints. Each subsequent A* run adds a fixed temporary penalty to cells used by earlier routes, retaining hard barriers and existing soft-constraint penalties. Route paths are rejected when their shared grid-cell ratio with an accepted route meets the 0.82 similarity threshold. This is a diversity heuristic, not a mathematically optimal K-shortest-path algorithm; it returns fewer than requested when no additional distinct route is found.
+
+The original `combined.tif` is only read. Temporary route penalties exist in memory for the request. Each candidate response includes geographical distance, accumulated distance-weighted route cost, slope/elevation summary values derived from the route cells, and vegetation/environmental summaries only when corresponding rasters have valid samples. Missing values are `null`. The frontend lists route comparisons, makes the selected alternative prominent, and synchronizes map clicks and comparison-panel selection.
 
 ## Map Integration
 

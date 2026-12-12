@@ -107,13 +107,31 @@ export interface CostMapPreferences {
 export type RouteSelectionMode = "start" | "destination" | null;
 
 export interface RouteResult {
+  route_id: string;
+  name: string;
   geometry: {
     type: "LineString";
     coordinates: [number, number][];
   };
   distance_m: number;
   accumulated_cost: number;
+  average_slope_degrees: number | null;
+  maximum_slope_degrees: number | null;
+  average_elevation_m: number | null;
+  minimum_elevation_m: number | null;
+  maximum_elevation_m: number | null;
+  elevation_gain_m: number | null;
+  elevation_loss_m: number | null;
+  average_vegetation_index: number | null;
+  average_environmental_cost: number | null;
   calculation_status: "success";
+}
+
+export interface RouteAlternativesResponse {
+  routes: RouteResult[];
+  requested_count: number;
+  returned_count: number;
+  message: string | null;
 }
 
 export interface CostMapInspection {

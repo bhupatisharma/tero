@@ -3,6 +3,7 @@ from __future__ import annotations
 import heapq
 import math
 from collections import OrderedDict
+from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 
@@ -15,13 +16,29 @@ from rasterio.windows import Window
 from shapely.geometry import shape
 from shapely.ops import transform
 
-from app.models import GeographicPoint, RouteLineGeometry, RouteResponse
-from app.services.cost_map import CostMapProcessingError, _lock_for_dem, get_cost_map_state
+from app.models import (
+    GeographicPoint,
+    RouteAlternativesResponse,
+    RouteLineGeometry,
+    RouteResponse,
+)
+from app.services.cost_map import (
+    CostMapProcessingError,
+    _cost_directory,
+    _lock_for_dem,
+    get_cost_map_state,
+)
 from app.services.constraints import ConstraintProcessingError, load_constraints
+from app.services.layer_cache import LAYER_FILES, fetched_directory
 from app.services.routing_acceleration import astar as accelerated_astar
 
 ROUTE_BLOCK_SIZE = 128
 ROUTE_BLOCK_CACHE_SIZE = 16
+DEFAULT_ALTERNATIVE_COUNT = 3
+MAX_ALTERNATIVE_COUNT = 5
+ROUTE_DIVERSITY_PENALTY = 5.0
+ROUTE_SIMILARITY_THRESHOLD = 0.82
+MAX_ALTERNATIVE_ATTEMPTS_PER_ROUTE = 3
 _DIRECTIONS = (
     (-1, -1), (-1, 0), (-1, 1),
     (0, -1),             (0, 1),
@@ -37,17 +54,25 @@ class NoRouteError(RouteCalculationError):
     pass
 
 
+@dataclass(frozen=True)
+class _CalculatedRoute:
+    response: RouteResponse
+    path: list[tuple[int, int]]
+
+
 class _CostRaster:
     def __init__(
         self,
         dataset: rasterio.DatasetReader,
         hard_constraints: dict[str, np.ndarray] | None = None,
         soft_penalty: np.ndarray | None = None,
+        temporary_penalty: np.ndarray | None = None,
     ) -> None:
         self.dataset = dataset
         self.blocks: OrderedDict[tuple[int, int], np.ma.MaskedArray] = OrderedDict()
         self.hard_constraints = hard_constraints or {}
         self.soft_penalty = soft_penalty
+        self.temporary_penalty = temporary_penalty
 
     def minimum_valid_cost(self) -> float | None:
         minimum = math.inf
@@ -94,6 +119,8 @@ class _CostRaster:
             return None
         if self.soft_penalty is not None:
             cost += float(self.soft_penalty[row, column])
+        if self.temporary_penalty is not None:
+            cost += float(self.temporary_penalty[row, column])
         return cost
 
 
@@ -193,6 +220,7 @@ def _accelerated_costs(
     dataset: rasterio.DatasetReader,
     hard_constraints: dict[str, np.ndarray] | None = None,
     soft_penalty: np.ndarray | None = None,
+    temporary_penalty: np.ndarray | None = None,
 ) -> tuple[np.ndarray, float]:
     raster = dataset.read(1, masked=True)
     costs = np.ascontiguousarray(raster.data)
@@ -209,6 +237,10 @@ def _accelerated_costs(
     if soft_penalty is not None:
         costs = costs.astype(np.float64)
         costs[valid] += soft_penalty[valid]
+    if temporary_penalty is not None:
+        if costs.dtype != np.float64:
+            costs = costs.astype(np.float64)
+        costs[valid] += temporary_penalty[valid]
     if not np.any(valid):
         raise RouteCalculationError("The combined cost raster contains no traversable cells.")
     minimum_cost = float(np.min(costs, where=valid, initial=np.inf))
@@ -369,6 +401,122 @@ def _constraint_rasters(
     return hard_constraints, soft_penalty
 
 
+def _sample_path_raster(
+    raster_path: Path,
+    reference: rasterio.DatasetReader,
+    path: list[tuple[int, int]],
+) -> list[float | None]:
+    if not raster_path.is_file():
+        return [None] * len(path)
+    with rasterio.open(raster_path) as source:
+        source_crs = CRS.from_user_input(source.crs) if source.crs else None
+        reference_crs = CRS.from_user_input(reference.crs)
+        transformer = (
+            Transformer.from_crs(reference_crs, source_crs, always_xy=True)
+            if source_crs and source_crs != reference_crs
+            else None
+        )
+        positions = []
+        for row, column in path:
+            x, y = reference.transform @ (column + 0.5, row + 0.5)
+            if transformer:
+                x, y = transformer.transform(x, y, errcheck=True)
+            positions.append((x, y))
+        values: list[float | None] = []
+        for sampled in source.sample(positions, indexes=1, masked=True):
+            value = sampled[0]
+            if np.ma.is_masked(value) or not math.isfinite(float(value)):
+                values.append(None)
+            else:
+                values.append(float(value))
+        return values
+
+
+def _route_characteristics(
+    dem_directory: Path,
+    reference: rasterio.DatasetReader,
+    path: list[tuple[int, int]],
+    distance_between,
+) -> dict[str, float | None]:
+    dem_path = next(iter(sorted(dem_directory.glob("original.*"))), None)
+    elevation = (
+        _sample_path_raster(dem_path, reference, path)
+        if dem_path
+        else [None] * len(path)
+    )
+    if dem_path:
+        with rasterio.open(dem_path) as dem:
+            units = (dem.tags(1).get("units") or dem.tags().get("units") or "m").lower()
+        vertical_scale = (
+            0.3048 if units in {"ft", "foot", "feet"} else
+            1200 / 3937 if units == "us survey foot" else
+            1.0
+        )
+        elevation = [
+            value * vertical_scale if value is not None else None
+            for value in elevation
+        ]
+    valid_elevations = [value for value in elevation if value is not None]
+    slopes = [
+        math.degrees(math.atan(abs(second - first) / distance))
+        for first, second, current, following in zip(
+            elevation,
+            elevation[1:],
+            path,
+            path[1:],
+        )
+        if first is not None
+        and second is not None
+        and (distance := distance_between(current, following)) > 0
+    ]
+    differences = [
+        second - first
+        for first, second in zip(elevation, elevation[1:])
+        if first is not None and second is not None
+    ]
+
+    fetched = fetched_directory(dem_directory)
+    vegetation_values = _sample_path_raster(
+        fetched / LAYER_FILES["vegetation"],
+        reference,
+        path,
+    )
+    vegetation = [value for value in vegetation_values if value is not None]
+    environmental_values: list[float] = []
+    for factor_name in ("landcover", "vegetation"):
+        factor_values = _sample_path_raster(
+            _cost_directory(dem_directory) / f"{factor_name}.tif",
+            reference,
+            path,
+        )
+        environmental_values.extend(
+            value for value in factor_values if value is not None
+        )
+
+    return {
+        "average_slope_degrees": float(np.mean(slopes)) if slopes else None,
+        "maximum_slope_degrees": max(slopes) if slopes else None,
+        "average_elevation_m": float(np.mean(valid_elevations)) if valid_elevations else None,
+        "minimum_elevation_m": min(valid_elevations) if valid_elevations else None,
+        "maximum_elevation_m": max(valid_elevations) if valid_elevations else None,
+        "elevation_gain_m": sum(max(0.0, difference) for difference in differences) if differences else None,
+        "elevation_loss_m": sum(max(0.0, -difference) for difference in differences) if differences else None,
+        "average_vegetation_index": float(np.mean(vegetation)) if vegetation else None,
+        "average_environmental_cost": (
+            float(np.mean(environmental_values)) if environmental_values else None
+        ),
+    }
+
+
+def _path_similarity(
+    first: list[tuple[int, int]],
+    second: list[tuple[int, int]],
+) -> float:
+    first_cells = set(first)
+    second_cells = set(second)
+    return len(first_cells & second_cells) / max(1, min(len(first_cells), len(second_cells)))
+
+
 def _astar(
     grid: _CostRaster,
     start: tuple[int, int],
@@ -451,7 +599,8 @@ def _calculate_route_unlocked(
     dem_id: str,
     start_point: GeographicPoint,
     destination_point: GeographicPoint,
-) -> RouteResponse:
+    temporary_penalty: np.ndarray | None = None,
+) -> _CalculatedRoute:
     try:
         state = get_cost_map_state(dem_directory, dem_id)
     except CostMapProcessingError as error:
@@ -498,7 +647,12 @@ def _calculate_route_unlocked(
                         "The combined cost raster does not match the uploaded DEM grid."
                     )
             hard_constraints, soft_penalty = _constraint_rasters(dataset, dem_directory)
-            grid = _CostRaster(dataset, hard_constraints, soft_penalty)
+            grid = _CostRaster(
+                dataset,
+                hard_constraints,
+                soft_penalty,
+                temporary_penalty,
+            )
             start = _point_cell(start_point, dataset, grid, "start")
             destination = _point_cell(destination_point, dataset, grid, "destination")
             distance_between, geographic_coordinates = _route_distance_function(dataset, crs)
@@ -522,6 +676,7 @@ def _calculate_route_unlocked(
                     dataset,
                     hard_constraints,
                     soft_penalty,
+                    temporary_penalty,
                 )
                 heuristic = _accelerated_heuristic(
                     dataset, crs, destination, minimum_cost
@@ -553,6 +708,20 @@ def _calculate_route_unlocked(
                 distance_between(first, second)
                 for first, second in zip(path, path[1:])
             )
+            reporting_grid = _CostRaster(dataset, hard_constraints, soft_penalty)
+            accumulated_cost = 0.0
+            for first, second in zip(path, path[1:]):
+                first_cost = reporting_grid.cost(*first)
+                second_cost = reporting_grid.cost(*second)
+                if first_cost is None or second_cost is None:
+                    raise RouteCalculationError(
+                        "A calculated route intersects an inaccessible cell."
+                    )
+                accumulated_cost += (
+                    distance_between(first, second)
+                    * (first_cost + second_cost)
+                    / 2
+                )
             coordinates = geographic_coordinates(path)
             if len(coordinates) == 1:
                 coordinates.append(coordinates[0])
@@ -563,11 +732,19 @@ def _calculate_route_unlocked(
                 raise RouteCalculationError(
                     "The calculated route could not be transformed to geographic coordinates."
                 )
-            return RouteResponse(
+            characteristics = _route_characteristics(
+                dem_directory,
+                dataset,
+                path,
+                distance_between,
+            )
+            response = RouteResponse(
                 geometry=RouteLineGeometry(coordinates=coordinates),
                 distance_m=distance_m,
                 accumulated_cost=accumulated_cost,
+                **characteristics,
             )
+            return _CalculatedRoute(response=response, path=path)
     except (OSError, rasterio.errors.RasterioError, ProjError, ValueError) as error:
         if isinstance(error, RouteCalculationError):
             raise
@@ -583,4 +760,87 @@ def calculate_route(
     destination: GeographicPoint,
 ) -> RouteResponse:
     with _lock_for_dem(dem_directory):
-        return _calculate_route_unlocked(dem_directory, dem_id, start, destination)
+        return _calculate_route_unlocked(
+            dem_directory,
+            dem_id,
+            start,
+            destination,
+        ).response
+
+
+def calculate_route_alternatives(
+    dem_directory: Path,
+    dem_id: str,
+    start: GeographicPoint,
+    destination: GeographicPoint,
+    requested_count: int = DEFAULT_ALTERNATIVE_COUNT,
+) -> RouteAlternativesResponse:
+    if not 1 <= requested_count <= MAX_ALTERNATIVE_COUNT:
+        raise RouteCalculationError(
+            f"Requested alternatives must be between 1 and {MAX_ALTERNATIVE_COUNT}."
+        )
+    with _lock_for_dem(dem_directory):
+        routes: list[_CalculatedRoute] = [
+            _calculate_route_unlocked(dem_directory, dem_id, start, destination)
+        ]
+        used_penalty: np.ndarray | None = None
+        attempted = 0
+        attempt_limit = max(
+            1,
+            (requested_count - 1) * MAX_ALTERNATIVE_ATTEMPTS_PER_ROUTE,
+        )
+        stop_reason: str | None = None
+        while len(routes) < requested_count and attempted < attempt_limit:
+            attempted += 1
+            previous = routes[-1].path
+            if used_penalty is None:
+                raster_path = dem_directory / "cost-map" / "combined.tif"
+                with rasterio.open(raster_path) as dataset:
+                    used_penalty = np.zeros(
+                        (dataset.height, dataset.width),
+                        dtype=np.float64,
+                    )
+            for row, column in set(previous[1:-1]):
+                used_penalty[row, column] += ROUTE_DIVERSITY_PENALTY
+            try:
+                candidate = _calculate_route_unlocked(
+                    dem_directory,
+                    dem_id,
+                    start,
+                    destination,
+                    used_penalty.copy(),
+                )
+            except NoRouteError:
+                stop_reason = "No additional route was available without crossing inaccessible cells."
+                break
+            except RouteCalculationError as error:
+                stop_reason = f"Stopped generating alternatives: {error}"
+                break
+            if any(
+                _path_similarity(candidate.path, existing.path)
+                >= ROUTE_SIMILARITY_THRESHOLD
+                for existing in routes
+            ):
+                if attempted >= attempt_limit:
+                    stop_reason = "Only meaningfully different routes are included."
+                    break
+                continue
+            routes.append(candidate)
+        if len(routes) < requested_count and stop_reason is None:
+            stop_reason = "Only meaningfully different routes are included."
+
+        named_routes = [
+            route.response.model_copy(
+                update={
+                    "route_id": f"route-{index}",
+                    "name": f"Route {index}",
+                }
+            )
+            for index, route in enumerate(routes, start=1)
+        ]
+        return RouteAlternativesResponse(
+            routes=named_routes,
+            requested_count=requested_count,
+            returned_count=len(named_routes),
+            message=stop_reason,
+        )

@@ -6,6 +6,7 @@ import numpy as np
 import pytest
 import rasterio
 from pyproj import Geod, Transformer
+from rasterio.features import rasterize
 from rasterio.transform import from_origin
 from fastapi.testclient import TestClient
 
@@ -19,7 +20,13 @@ from app.models import (
 from app.services import routing
 from app.services.cost_map import FACTOR_NAMES, generate_cost_map
 from app.services.dem_processing import process_dem
-from app.services.routing import NoRouteError, RouteCalculationError, calculate_route
+from app.services.routing import (
+    NoRouteError,
+    RouteCalculationError,
+    _path_similarity,
+    calculate_route,
+    calculate_route_alternatives,
+)
 from app.models import GeographicConstraintCreate
 from app.services.constraints import create_constraint
 
@@ -304,6 +311,143 @@ def test_route_api_returns_geojson_line_and_route_metrics(tmp_path, monkeypatch)
     assert len(result["geometry"]["coordinates"]) == 3
     assert result["distance_m"] == pytest.approx(20 * np.sqrt(2))
     assert result["accumulated_cost"] == pytest.approx(result["distance_m"] * 0.4)
+
+
+def test_alternative_routes_are_diverse_and_do_not_modify_combined_raster(
+    tmp_path, monkeypatch
+) -> None:
+    values = np.full((9, 9), 0.25, dtype=np.float32)
+    path = _write_cost_raster(tmp_path, values)
+    _activate_cost_map(monkeypatch)
+    before = path.read_bytes()
+
+    result = calculate_route_alternatives(
+        tmp_path,
+        "dem-id",
+        _point_for_cell(4, 0),
+        _point_for_cell(4, 8),
+        requested_count=3,
+    )
+
+    assert 2 <= result.returned_count <= result.requested_count
+    assert len(result.routes) == result.returned_count
+    for index, first in enumerate(result.routes):
+        assert first.name == f"Route {index + 1}"
+        assert first.distance_m > 0
+        assert first.accumulated_cost == pytest.approx(first.distance_m * 0.25)
+        for second in result.routes[index + 1:]:
+            first_coordinates = set(first.geometry.coordinates)
+            second_coordinates = set(second.geometry.coordinates)
+            overlap = len(first_coordinates & second_coordinates) / min(
+                len(first_coordinates),
+                len(second_coordinates),
+            )
+            assert overlap < 0.82
+    assert result.routes[0].average_slope_degrees == pytest.approx(0)
+    assert result.routes[0].average_vegetation_index is None
+    assert result.routes[0].average_environmental_cost is None
+    assert path.read_bytes() == before
+
+
+def test_alternative_routes_respect_hard_constraints(tmp_path, monkeypatch) -> None:
+    values = np.full((9, 9), 0.25, dtype=np.float32)
+    _write_cost_raster(tmp_path, values)
+    _activate_cost_map(monkeypatch)
+    geometry = _constraint_polygon_for_projected_cells(4, 5, 3, 6)
+    create_constraint(
+        tmp_path,
+        GeographicConstraintCreate(
+            name="Hard block",
+            constraint_type="hard",
+            kind="polygon",
+            geometry=geometry,
+        ),
+    )
+
+    alternatives = calculate_route_alternatives(
+        tmp_path,
+        "dem-id",
+        _point_for_cell(4, 0),
+        _point_for_cell(4, 8),
+        requested_count=3,
+    )
+    forbidden = rasterize(
+        [(geometry, 1)],
+        out_shape=values.shape,
+        transform=from_origin(ORIGIN_X, ORIGIN_Y, 10, 10),
+        all_touched=True,
+    ).astype(bool)
+    inverse = Transformer.from_crs(4326, CRS, always_xy=True)
+
+    assert alternatives.returned_count > 1
+    for route in alternatives.routes:
+        for longitude, latitude in route.geometry.coordinates:
+            x, y = inverse.transform(longitude, latitude)
+            row, column = rasterio.transform.rowcol(
+                from_origin(ORIGIN_X, ORIGIN_Y, 10, 10),
+                x,
+                y,
+            )
+            assert not forbidden[row, column]
+
+
+def test_alternative_generation_returns_one_route_when_only_one_exists(
+    tmp_path, monkeypatch
+) -> None:
+    _write_cost_raster(tmp_path, np.full((3, 3), 0.4))
+    _activate_cost_map(monkeypatch)
+    point = _point_for_cell(1, 1)
+
+    result = calculate_route_alternatives(
+        tmp_path,
+        "dem-id",
+        point,
+        point,
+        requested_count=3,
+    )
+
+    assert result.returned_count == 1
+    assert result.message is not None
+
+
+def test_route_alternatives_api_returns_comparison_data(tmp_path, monkeypatch) -> None:
+    dem_id = "c" * 32
+    directory = tmp_path / dem_id
+    directory.mkdir()
+    _write_cost_raster(directory, np.full((9, 9), 0.25, dtype=np.float32))
+    _activate_cost_map(monkeypatch)
+    app.state.dem_storage_dir = tmp_path
+    start = _point_for_cell(4, 0)
+    destination = _point_for_cell(4, 8)
+
+    with TestClient(app) as client:
+        response = client.post(
+            f"/api/dem/{dem_id}/routes/alternatives",
+            json={
+                "start": start.model_dump(),
+                "destination": destination.model_dump(),
+                "requested_count": 3,
+            },
+        )
+
+    assert response.status_code == 200, response.text
+    result = response.json()
+    assert result["returned_count"] == len(result["routes"])
+    assert len(result["routes"]) > 1
+    first = result["routes"][0]
+    assert first["name"] == "Route 1"
+    assert first["average_slope_degrees"] == pytest.approx(0)
+    assert first["average_vegetation_index"] is None
+
+
+def test_route_similarity_rejects_near_duplicate_grid_paths() -> None:
+    first = [(2, column) for column in range(10)]
+    nearly_identical = [(2, column) for column in range(9)] + [(3, 9)]
+    distinct = [(row, column) for row, column in zip([0, 1, 2, 3, 4], range(5))]
+
+    assert _path_similarity(first, nearly_identical) == pytest.approx(0.9)
+    assert _path_similarity(first, nearly_identical) >= 0.82
+    assert _path_similarity(first, distinct) < 0.82
 
 
 def test_routing_reports_when_no_current_combined_cost_map_exists(

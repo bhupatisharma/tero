@@ -139,6 +139,12 @@ Polygon constraints can be redrawn to move or resize them. Circular constraints 
 
 Routing reads enabled constraints from the DEM-specific constraint layer. Hard areas are rasterized as inaccessible temporary cells, while soft areas add their configured normalized penalty to intersecting routing cells. The original Phase 4 `combined.tif` is never rewritten. Start and destination points inside an enabled hard constraint are rejected with the constraint name. Creating, editing, disabling, enabling or deleting a constraint clears the displayed route until it is recalculated.
 
+## Phase 7: Alternative routes
+
+In **Least-cost route**, choose how many alternatives to request (1–5, default 3), select a start and destination, then click **Generate route alternatives**. The first route uses the regular Phase 4 cost surface and Phase 6 constraints. Later A* passes add a temporary penalty to previously used cells; routes that are identical or share at least 82% of the shorter route's cells are filtered. This is a practical diversity heuristic, not a mathematically optimal K-shortest-path guarantee. If fewer distinct paths are available, the comparison panel reports the smaller set.
+
+The comparison panel shows geographical distance separately from accumulated routing cost, plus available average/maximum slope, elevation range and gain/loss, NDVI and environmental cost summaries. Missing raster-derived measurements are shown as unavailable. Select a route in the panel or click it on the map; the selected path is highlighted, and changing points, cost-map settings or constraints clears the old alternatives.
+
 ## Checks
 
 Frontend, from `frontend/`:
@@ -160,4 +166,4 @@ GitHub Actions runs frontend and backend checks on Ubuntu and Windows. Windows i
 
 ## Scope
 
-Phases 1–6 provide the map workspace, DEM ingestion and previews, optional geographical data, a dynamic weighted cost surface, geographical constraints, and single-route A* planning. Alternative routes, multi-band DEM interpretation, detailed route statistics, and 3D terrain rendering remain out of scope. See [docs/IMPLEMENTATION_STATUS.md](docs/IMPLEMENTATION_STATUS.md) for completed work and limitations.
+Phases 1–7 provide the map workspace, DEM ingestion and previews, optional geographical data, a dynamic weighted cost surface, geographical constraints, single-route A* planning, and heuristic alternative routes. 3D visualization, detailed route statistics, multi-band DEM interpretation, and project management/export remain out of scope. See [docs/IMPLEMENTATION_STATUS.md](docs/IMPLEMENTATION_STATUS.md) for completed work and limitations.

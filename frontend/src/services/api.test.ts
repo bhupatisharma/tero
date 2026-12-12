@@ -1,5 +1,11 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { API_BASE_URL, calculateRoute, fetchDem, fetchHealth } from "./api";
+import {
+  API_BASE_URL,
+  calculateRoute,
+  calculateRouteAlternatives,
+  fetchDem,
+  fetchHealth,
+} from "./api";
 
 const healthPayload = {
   status: "ok",
@@ -60,6 +66,44 @@ describe("fetchHealth", () => {
         { longitude: 0, latitude: 0 },
         { longitude: 1, latitude: 1 },
       )).rejects.toThrow("The start point is outside coverage.");
+    });
+
+    it("requests and validates multiple route alternatives", async () => {
+      const route = {
+        route_id: "route-1",
+        name: "Route 1",
+        geometry: { type: "LineString", coordinates: [[-122, 37], [-122.1, 37.1]] },
+        distance_m: 1234,
+        accumulated_cost: 456,
+        calculation_status: "success",
+      };
+      const payload = {
+        routes: [route],
+        requested_count: 2,
+        returned_count: 1,
+        message: "Only one route found.",
+      };
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(
+        new Response(JSON.stringify(payload), { status: 200 }),
+      ));
+
+      await expect(calculateRouteAlternatives(
+        "dem-id",
+        { longitude: -122, latitude: 37 },
+        { longitude: -122.1, latitude: 37.1 },
+        2,
+      )).resolves.toEqual(payload);
+      expect(fetch).toHaveBeenCalledWith(
+        `${API_BASE_URL}/api/dem/dem-id/routes/alternatives`,
+        expect.objectContaining({
+          method: "POST",
+          body: JSON.stringify({
+            start: { longitude: -122, latitude: 37 },
+            destination: { longitude: -122.1, latitude: 37.1 },
+            requested_count: 2,
+          }),
+        }),
+      );
     });
   });
 

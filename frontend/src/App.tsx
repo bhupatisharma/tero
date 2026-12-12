@@ -3,7 +3,7 @@ import MapView from "./components/Map/MapView";
 import Sidebar from "./components/Sidebar/Sidebar";
 import { useBackendHealth } from "./hooks/useBackendHealth";
 import {
-  calculateRoute,
+  calculateRouteAlternatives,
   createConstraint,
   deleteConstraint,
   deleteDem,
@@ -151,6 +151,9 @@ export default function App() {
   const [routeDestination, setRouteDestination] = useState<GeographicCoordinates | null>(null);
   const [routeSelectionMode, setRouteSelectionMode] = useState<RouteSelectionMode>(null);
   const [routeResult, setRouteResult] = useState<RouteResult | null>(null);
+  const [routeAlternatives, setRouteAlternatives] = useState<RouteResult[]>([]);
+  const [selectedRouteId, setSelectedRouteId] = useState<string | null>(null);
+  const [requestedRouteCount, setRequestedRouteCount] = useState(3);
   const [routeCalculating, setRouteCalculating] = useState(false);
   const [routeStatus, setRouteStatus] = useState("");
   const [routeError, setRouteError] = useState("");
@@ -171,6 +174,11 @@ export default function App() {
   const invalidateRouteCalculation = () => {
     routeRequestVersionRef.current += 1;
     setRouteCalculating(false);
+  };
+  const clearDisplayedRoutes = () => {
+    setRouteResult(null);
+    setRouteAlternatives([]);
+    setSelectedRouteId(null);
   };
   const costPreferencesDirty = Boolean(
     costMap?.generated && !preferencesMatchCostMap(costPreferences, costMap),
@@ -254,7 +262,7 @@ export default function App() {
       setRouteStart(null);
       setRouteDestination(null);
       setRouteSelectionMode(null);
-      setRouteResult(null);
+      clearDisplayedRoutes();
       setRouteStatus("");
       setRouteError("");
       setCostInspection(null);
@@ -352,7 +360,7 @@ export default function App() {
       setRouteStart(null);
       setRouteDestination(null);
       setRouteSelectionMode(null);
-      setRouteResult(null);
+      clearDisplayedRoutes();
       setRouteStatus("");
       setRouteError("");
       if (previousDem) void deleteDem(previousDem.dem_id).catch(() => undefined);
@@ -393,7 +401,7 @@ export default function App() {
 
   const markConstraintsChanged = () => {
     invalidateRouteCalculation();
-    setRouteResult(null);
+    clearDisplayedRoutes();
     setRouteStatus("Constraints changed. Recalculate the route to apply the updated areas.");
   };
 
@@ -566,7 +574,7 @@ export default function App() {
     invalidateRouteCalculation();
     setCostError("");
     setCostGenerating(true);
-    setRouteResult(null);
+    clearDisplayedRoutes();
     setRouteError("");
     setRouteStatus("Updating the combined cost map; calculate a new route when it is ready.");
     try {
@@ -589,7 +597,7 @@ export default function App() {
     setCostPreferences(preferences);
     invalidateRouteCalculation();
     if (routeResult || routeCalculating) {
-      setRouteResult(null);
+      clearDisplayedRoutes();
       setRouteStatus("Cost preferences changed; the previous route was cleared. Update the cost map before routing.");
     }
   };
@@ -597,7 +605,7 @@ export default function App() {
   const handleRouteStartSelect = (coordinates: GeographicCoordinates) => {
     invalidateRouteCalculation();
     setRouteStart(coordinates);
-    setRouteResult(null);
+    clearDisplayedRoutes();
     setRouteError("");
     setRouteStatus("Start point selected. Calculate a route when both points are valid.");
   };
@@ -615,7 +623,7 @@ export default function App() {
   const handleRouteDestinationSelect = (coordinates: GeographicCoordinates) => {
     invalidateRouteCalculation();
     setRouteDestination(coordinates);
-    setRouteResult(null);
+    clearDisplayedRoutes();
     setRouteError("");
     setRouteStatus("Destination selected. Calculate a route when both points are valid.");
   };
@@ -623,7 +631,7 @@ export default function App() {
   const handleRouteStartClear = () => {
     invalidateRouteCalculation();
     setRouteStart(null);
-    setRouteResult(null);
+    clearDisplayedRoutes();
     setRouteError("");
     setRouteStatus("Start point cleared. Select a new location on the map.");
   };
@@ -631,12 +639,12 @@ export default function App() {
   const handleRouteDestinationClear = () => {
     invalidateRouteCalculation();
     setRouteDestination(null);
-    setRouteResult(null);
+    clearDisplayedRoutes();
     setRouteError("");
     setRouteStatus("Destination cleared. Select a new location on the map.");
   };
 
-  const handleCalculateRoute = async () => {
+  const handleCalculateRoute = async (requestedCount: number) => {
     if (!dem || !routeStart || !routeDestination) return;
     if (costGenerating || costPreferencesDirty || !costMap?.generated) {
       setRouteError("Generate the current cost-map preferences before calculating a route.");
@@ -644,14 +652,23 @@ export default function App() {
     }
     setRouteCalculating(true);
     setRouteError("");
-    setRouteResult(null);
-    setRouteStatus("Calculating a least-cost route on the combined raster…");
+    clearDisplayedRoutes();
+    setRouteStatus(`Generating up to ${requestedCount} route alternatives…`);
     const requestVersion = ++routeRequestVersionRef.current;
     try {
-      const result = await calculateRoute(dem.dem_id, routeStart, routeDestination);
+      const result = await calculateRouteAlternatives(
+        dem.dem_id,
+        routeStart,
+        routeDestination,
+        requestedCount,
+      );
       if (requestVersion !== routeRequestVersionRef.current) return;
-      setRouteResult(result);
-      setRouteStatus("Route calculated using the current combined cost raster.");
+      setRouteAlternatives(result.routes);
+      setSelectedRouteId(result.routes[0]?.route_id ?? null);
+      setRouteResult(result.routes[0] ?? null);
+      setRouteStatus(
+        result.message ?? `Generated ${result.returned_count} meaningfully different routes.`,
+      );
     } catch (error) {
       if (requestVersion !== routeRequestVersionRef.current) return;
       setRouteError(error instanceof Error ? error.message : "Route calculation failed.");
@@ -663,9 +680,14 @@ export default function App() {
 
   const handleClearRoute = () => {
     invalidateRouteCalculation();
-    setRouteResult(null);
+    clearDisplayedRoutes();
     setRouteError("");
     setRouteStatus("Route cleared. The selected points are ready for another calculation.");
+  };
+
+  const handleRouteSelect = (route: RouteResult) => {
+    setSelectedRouteId(route.route_id);
+    setRouteResult(route);
   };
 
   return (
@@ -747,6 +769,9 @@ export default function App() {
           routeDestination={routeDestination}
           routeSelectionMode={routeSelectionMode}
           routeResult={routeResult}
+          routeAlternatives={routeAlternatives}
+          selectedRouteId={selectedRouteId}
+          requestedRouteCount={requestedRouteCount}
           costMapDirty={costPreferencesDirty}
           routeCalculating={routeCalculating}
           routeStatus={routeStatus}
@@ -754,7 +779,9 @@ export default function App() {
           onRouteSelectionModeChange={handleRouteSelectionModeChange}
           onRouteStartClear={handleRouteStartClear}
           onRouteDestinationClear={handleRouteDestinationClear}
-          onCalculateRoute={() => void handleCalculateRoute()}
+          onCalculateRoute={(count) => void handleCalculateRoute(count)}
+          onRequestedRouteCountChange={setRequestedRouteCount}
+          onRouteSelect={handleRouteSelect}
           onClearRoute={handleClearRoute}
           constraints={constraints}
           selectedConstraintId={selectedConstraintId}
@@ -794,7 +821,8 @@ export default function App() {
             routeStart={routeStart}
             routeDestination={routeDestination}
             routeSelectionMode={routeSelectionMode}
-            routeResult={routeResult}
+            routeAlternatives={routeAlternatives}
+            selectedRouteId={selectedRouteId}
             constraints={constraints}
             selectedConstraintId={selectedConstraintId}
             constraintDrawMode={constraintDrawMode}
@@ -808,6 +836,10 @@ export default function App() {
             onRouteStartSelect={handleRouteStartSelect}
             onRouteDestinationSelect={handleRouteDestinationSelect}
             onConstraintMapSelect={handleConstraintMapSelect}
+            onRouteSelect={(routeId) => {
+              const route = routeAlternatives.find((item) => item.route_id === routeId);
+              if (route) handleRouteSelect(route);
+            }}
           />
           <div className="map-readout" aria-live="polite">
             <span className="readout-icon" aria-hidden="true">+</span>

@@ -13,13 +13,18 @@ interface RoutingPanelProps {
   destination: GeographicCoordinates | null;
   selectionMode: RouteSelectionMode;
   route: RouteResult | null;
+  alternatives: RouteResult[];
+  selectedRouteId: string | null;
+  requestedCount: number;
   isCalculating: boolean;
   status: string;
   error: string;
   onSelectionModeChange: (mode: RouteSelectionMode) => void;
   onStartClear: () => void;
   onDestinationClear: () => void;
-  onCalculate: () => void;
+  onCalculate: (requestedCount: number) => void;
+  onRequestedCountChange: (count: number) => void;
+  onRouteSelect: (route: RouteResult) => void;
   onRouteClear: () => void;
 }
 
@@ -61,6 +66,9 @@ export default function RoutingPanel(props: RoutingPanelProps) {
     props.destination &&
     !props.isCalculating,
   );
+  const selectedRoute = props.alternatives.find(
+    (route) => route.route_id === props.selectedRouteId,
+  ) ?? props.route;
 
   let availabilityMessage = "";
   if (props.costMapGenerating) {
@@ -126,15 +134,25 @@ export default function RoutingPanel(props: RoutingPanelProps) {
       )}
       {availabilityMessage && <p className="routing-note">{availabilityMessage}</p>}
       <div className="route-actions">
+        <label className="route-count">
+          Alternatives
+          <select
+            aria-label="Number of route alternatives"
+            value={props.requestedCount}
+            onChange={(event) => props.onRequestedCountChange(Number(event.target.value))}
+          >
+            {[1, 2, 3, 4, 5].map((count) => <option key={count} value={count}>{count}</option>)}
+          </select>
+        </label>
         <button
           type="button"
           className="route-calculate"
           disabled={!canCalculate}
-          onClick={props.onCalculate}
+          onClick={() => props.onCalculate(props.requestedCount)}
         >
-          {props.isCalculating ? "Calculating route…" : "Calculate least-cost route"}
+          {props.isCalculating ? "Generating routes…" : "Generate route alternatives"}
         </button>
-        {(props.route || props.error) && (
+        {(props.route || props.error || props.alternatives.length > 0) && (
           <button type="button" className="route-clear" onClick={props.onRouteClear}>
             Clear route
           </button>
@@ -142,14 +160,55 @@ export default function RoutingPanel(props: RoutingPanelProps) {
       </div>
       {props.status && <p className="route-status" aria-live="polite">{props.status}</p>}
       {props.error && <p className="route-error" role="alert">{props.error}</p>}
+      {props.alternatives.length > 0 && (
+        <div className="route-comparison" aria-label="Route comparison">
+          <strong>Compare routes ({props.alternatives.length})</strong>
+          {props.alternatives.length < props.requestedCount && (
+            <small>Only {props.alternatives.length} meaningfully different route{props.alternatives.length === 1 ? "" : "s"} found.</small>
+          )}
+          {props.alternatives.map((alternative, index) => (
+            <button
+              type="button"
+              key={alternative.route_id}
+              className={`route-alternative${alternative.route_id === props.selectedRouteId ? " route-alternative--selected" : ""}`}
+              onClick={() => props.onRouteSelect(alternative)}
+              aria-pressed={alternative.route_id === props.selectedRouteId}
+            >
+              <span className={`route-alternative-swatch route-alternative-swatch--${index % 5}`} />
+              <span className="route-alternative-copy">
+                <strong>{alternative.name}</strong>
+                <span>Distance: {(alternative.distance_m / 1000).toFixed(3)} km</span>
+                <span>Accumulated cost: {alternative.accumulated_cost.toFixed(2)} cost·m</span>
+                <span>Avg / max slope: {formatMetric(alternative.average_slope_degrees, "°")} / {formatMetric(alternative.maximum_slope_degrees, "°")}</span>
+                <span>Elevation gain / loss: {formatMetric(alternative.elevation_gain_m, " m")} / {formatMetric(alternative.elevation_loss_m, " m")}</span>
+                <small>
+                  Elevation {formatMetric(alternative.minimum_elevation_m, "–")} to {formatMetric(alternative.maximum_elevation_m, " m")}
+                  {" · "}NDVI {formatMetric(alternative.average_vegetation_index, "")}
+                </small>
+              </span>
+            </button>
+          ))}
+          {selectedRoute && (
+            <small className="route-cost-explanation">
+              Selected: {selectedRoute.name}. Distance is geographical length; accumulated cost is the raster-weighted routing objective.
+            </small>
+          )}
+        </div>
+      )}
       {props.route && (
         <div className="route-results" aria-label="Route results">
-          <strong>Route calculated</strong>
+          <strong>{selectedRoute?.name ?? "Route calculated"}</strong>
           <span>Total distance: {(props.route.distance_m / 1000).toFixed(3)} km</span>
           <span>Accumulated cost: {props.route.accumulated_cost.toFixed(2)} cost·m</span>
-          <small>Calculated from the current combined cost raster.</small>
+          <small>Average slope: {formatMetric(props.route.average_slope_degrees, "°")}; maximum slope: {formatMetric(props.route.maximum_slope_degrees, "°")}.</small>
+          <small>Average elevation: {formatMetric(props.route.average_elevation_m, " m")}.</small>
+          <small>Calculated from the current combined cost raster and enabled constraints.</small>
         </div>
       )}
     </section>
   );
+}
+
+function formatMetric(value: number | null, unit: string): string {
+  return value === null || !Number.isFinite(value) ? "Unavailable" : `${value.toFixed(1)}${unit}`;
 }

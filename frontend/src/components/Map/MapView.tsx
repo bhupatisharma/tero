@@ -45,7 +45,8 @@ interface MapViewProps {
   routeStart: GeographicCoordinates | null;
   routeDestination: GeographicCoordinates | null;
   routeSelectionMode: RouteSelectionMode;
-  routeResult: RouteResult | null;
+  routeAlternatives: RouteResult[];
+  selectedRouteId: string | null;
   constraints: GeographicConstraint[];
   selectedConstraintId: string | null;
   constraintDrawMode: "polygon" | "circle" | null;
@@ -59,6 +60,7 @@ interface MapViewProps {
   onRouteStartSelect: (coordinates: GeographicCoordinates) => void;
   onRouteDestinationSelect: (coordinates: GeographicCoordinates) => void;
   onConstraintMapSelect: (coordinates: GeographicCoordinates) => void;
+  onRouteSelect: (routeId: string) => void;
 }
 
 function setBaseMapVisibility(map: MapLibreMap, visible: boolean) {
@@ -110,16 +112,28 @@ function removeCostLayers(map: MapLibreMap) {
   }
 }
 
-function routeGeoJson(route: RouteResult | null): FeatureCollection<LineString> {
+const ROUTE_COLORS = ["#1261a0", "#b14c2b", "#6b4c9a", "#23814b", "#be8b18"];
+
+function routeGeoJson(
+  routes: RouteResult[],
+  selectedRouteId: string | null,
+): FeatureCollection<LineString> {
+  const ordered = [...routes].sort(
+    (first, second) => Number(first.route_id === selectedRouteId) - Number(second.route_id === selectedRouteId),
+  );
   return {
     type: "FeatureCollection",
-    features: route
-      ? [{
+    features: ordered.map((route) => ({
         type: "Feature",
-        properties: {},
+        properties: {
+          route_id: route.route_id,
+          selected: route.route_id === selectedRouteId,
+          color: ROUTE_COLORS[
+            Math.max(0, Number(route.route_id.replace("route-", "")) - 1) % ROUTE_COLORS.length
+          ],
+        },
         geometry: route.geometry,
-      }]
-      : [],
+      })),
   };
 }
 
@@ -198,12 +212,17 @@ function constraintGeoJson(
   return { type: "FeatureCollection", features };
 }
 
-function ensureRouteLayers(map: MapLibreMap, route: RouteResult | null) {
+function ensureRouteLayers(
+  map: MapLibreMap,
+  routes: RouteResult[],
+  selectedRouteId: string | null,
+) {
+  const data = routeGeoJson(routes, selectedRouteId);
   const source = map.getSource("route-source") as GeoJSONSource | undefined;
   if (source) {
-    source.setData(routeGeoJson(route));
+    source.setData(data);
   } else {
-    map.addSource("route-source", { type: "geojson", data: routeGeoJson(route) });
+    map.addSource("route-source", { type: "geojson", data });
   }
   if (!map.getLayer("route-line-casing")) {
     map.addLayer({
@@ -220,7 +239,11 @@ function ensureRouteLayers(map: MapLibreMap, route: RouteResult | null) {
       type: "line",
       source: "route-source",
       layout: { "line-cap": "round", "line-join": "round" },
-      paint: { "line-color": "#1769aa", "line-width": 5 },
+      paint: {
+        "line-color": ["get", "color"],
+        "line-width": ["case", ["==", ["get", "selected"], true], 6, 3],
+        "line-opacity": ["case", ["==", ["get", "selected"], true], 1, 0.52],
+      },
     });
   }
   map.moveLayer("route-line-casing");
@@ -505,7 +528,8 @@ export default function MapView({
   routeStart,
   routeDestination,
   routeSelectionMode,
-  routeResult,
+  routeAlternatives,
+  selectedRouteId,
   constraints,
   selectedConstraintId,
   constraintDrawMode,
@@ -519,6 +543,7 @@ export default function MapView({
   onRouteStartSelect,
   onRouteDestinationSelect,
   onConstraintMapSelect,
+  onRouteSelect,
 }: MapViewProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const mapRef = useRef<MapLibreMap | null>(null);
@@ -538,7 +563,8 @@ export default function MapView({
   const costFactorVisibilityRef = useRef(costFactorVisibility);
   const routeStartRef = useRef(routeStart);
   const routeDestinationRef = useRef(routeDestination);
-  const routeResultRef = useRef(routeResult);
+  const routeAlternativesRef = useRef(routeAlternatives);
+  const selectedRouteIdRef = useRef(selectedRouteId);
   const routeSelectionModeRef = useRef(routeSelectionMode);
   const constraintDrawModeRef = useRef(constraintDrawMode);
   const styleLoadedRef = useRef(false);
@@ -550,6 +576,7 @@ export default function MapView({
     onRouteStartSelect,
     onRouteDestinationSelect,
     onConstraintMapSelect,
+    onRouteSelect,
   });
   const generatedCostLayers = Object.entries(costMap?.factors ?? {})
     .filter(([, factor]) => factor.generated)
@@ -569,6 +596,7 @@ export default function MapView({
       onRouteStartSelect,
       onRouteDestinationSelect,
       onConstraintMapSelect,
+      onRouteSelect,
     };
   }, [
     onMapStateChange,
@@ -578,6 +606,7 @@ export default function MapView({
     onRouteStartSelect,
     onRouteDestinationSelect,
     onConstraintMapSelect,
+    onRouteSelect,
   ]);
 
   useEffect(() => {
@@ -593,7 +622,8 @@ export default function MapView({
     costFactorVisibilityRef.current = costFactorVisibility;
     routeStartRef.current = routeStart;
     routeDestinationRef.current = routeDestination;
-    routeResultRef.current = routeResult;
+    routeAlternativesRef.current = routeAlternatives;
+    selectedRouteIdRef.current = selectedRouteId;
     routeSelectionModeRef.current = routeSelectionMode;
     constraintDrawModeRef.current = constraintDrawMode;
   }, [
@@ -609,7 +639,8 @@ export default function MapView({
     costFactorVisibility,
     routeStart,
     routeDestination,
-    routeResult,
+    routeAlternatives,
+    selectedRouteId,
     routeSelectionMode,
     constraintDrawMode,
   ]);
@@ -653,7 +684,11 @@ export default function MapView({
       addDemLayers(map, demRef.current);
       addSupportingLayers(map, demRef.current, supportingLayersRef.current, supportingVisibilityRef.current, supportingOpacityRef.current);
       addCostLayers(map, demRef.current, costMapRef.current, costVisibleRef.current, costFactorVisibilityRef.current);
-      ensureRouteLayers(map, routeResultRef.current);
+      ensureRouteLayers(
+        map,
+        routeAlternativesRef.current,
+        selectedRouteIdRef.current,
+      );
       ensureConstraintLayers(map, constraints, selectedConstraintId, draftPolygon, circleCenter, circleRadius);
       syncRouteMarker(map, startMarkerRef, routeStartRef.current, "#24734f");
       syncRouteMarker(map, destinationMarkerRef, routeDestinationRef.current, "#d85d3e");
@@ -691,6 +726,16 @@ export default function MapView({
       } else if (constraintDrawModeRef.current) {
         callbacksRef.current.onConstraintMapSelect(coordinates);
       } else {
+        if (map.getLayer("route-line")) {
+          const routeFeature = map.queryRenderedFeatures(event.point, {
+            layers: ["route-line"],
+          }).find((feature) => typeof feature.properties?.route_id === "string");
+          const routeId = routeFeature?.properties?.route_id;
+          if (typeof routeId === "string") {
+            callbacksRef.current.onRouteSelect(routeId);
+            return;
+          }
+        }
         markerRef.current?.remove();
         markerRef.current = new Marker({ color: "#d85d3e" })
           .setLngLat([coordinates.longitude, coordinates.latitude])
@@ -752,7 +797,7 @@ export default function MapView({
     const map = mapRef.current;
     if (!map || !styleLoadedRef.current) return;
     addCostLayers(map, dem, costMap, costVisible, costFactorVisibility);
-    ensureRouteLayers(map, routeResultRef.current);
+    ensureRouteLayers(map, routeAlternatives, selectedRouteId);
   }, [
     dem,
     costMap?.dem_id,
@@ -761,6 +806,8 @@ export default function MapView({
     generatedCostLayers,
     costVisible,
     costFactorVisibility,
+    routeAlternatives,
+    selectedRouteId,
   ]);
 
   useEffect(() => {
@@ -768,8 +815,8 @@ export default function MapView({
     if (!map || !styleLoadedRef.current) return;
     syncRouteMarker(map, startMarkerRef, routeStart, "#24734f");
     syncRouteMarker(map, destinationMarkerRef, routeDestination, "#d85d3e");
-    ensureRouteLayers(map, routeResult);
-  }, [routeStart, routeDestination, routeResult]);
+    ensureRouteLayers(map, routeAlternatives, selectedRouteId);
+  }, [routeStart, routeDestination, routeAlternatives, selectedRouteId]);
 
   useEffect(() => {
     const map = mapRef.current;

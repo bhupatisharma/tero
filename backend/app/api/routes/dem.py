@@ -16,6 +16,8 @@ from app.models import (
     GeographicConstraintCreate,
     GeographicConstraintImport,
     GeographicConstraintUpdate,
+    RouteAlternativesRequest,
+    RouteAlternativesResponse,
     RouteRequest,
     RouteResponse,
     SupportingLayerStatus,
@@ -38,7 +40,11 @@ from app.services.constraints import (
 )
 from app.services.layer_cache import LAYER_FILES, fetched_directory, initialize_status, load_status
 from app.services.layer_orchestration import fetch_one_layer, start_layer_fetches
-from app.services.routing import RouteCalculationError, calculate_route
+from app.services.routing import (
+    RouteCalculationError,
+    calculate_route,
+    calculate_route_alternatives,
+)
 
 router = APIRouter(prefix="/dem", tags=["dem"])
 DEM_ID_PATTERN = re.compile(r"^[0-9a-f]{32}$")
@@ -301,6 +307,29 @@ async def calculate_dem_route(
             dem_id,
             route.start,
             route.destination,
+        )
+    except RouteCalculationError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+
+
+@router.post(
+    "/{dem_id}/routes/alternatives",
+    response_model=RouteAlternativesResponse,
+)
+async def calculate_dem_route_alternatives(
+    request: Request,
+    dem_id: str,
+    routes: RouteAlternativesRequest,
+) -> RouteAlternativesResponse:
+    directory = _dem_directory(request, dem_id)
+    try:
+        return await run_in_threadpool(
+            calculate_route_alternatives,
+            directory,
+            dem_id,
+            routes.start,
+            routes.destination,
+            routes.requested_count,
         )
     except RouteCalculationError as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
